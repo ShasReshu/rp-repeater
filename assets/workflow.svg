@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+  <stop offset="0" stop-color="#0d1117"/>
+  <stop offset="0.55" stop-color="#111827"/>
+  <stop offset="1" stop-color="#0b1220"/>
+</linearGradient>
+<radialGradient id="glow" cx="0.15" cy="0.1" r="0.8">
+  <stop offset="0" stop-color="#39d0ff" stop-opacity="0.16"/>
+  <stop offset="1" stop-color="#39d0ff" stop-opacity="0"/>
+</radialGradient>
+<radialGradient id="glow2" cx="0.9" cy="0.9" r="0.7">
+  <stop offset="0" stop-color="#bc8cff" stop-opacity="0.13"/>
+  <stop offset="1" stop-color="#bc8cff" stop-opacity="0"/>
+</radialGradient>
+<filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+  <feDropShadow dx="0" dy="10" stdDeviation="18" flood-color="#000" flood-opacity="0.35"/>
+</filter>
+</defs>
+<rect width="1280" height="380" fill="url(#bg)"/>
+<rect width="1280" height="380" fill="url(#glow)"/>
+<text x="64" y="62" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="13" fill="#39d0ff" font-weight="bold" letter-spacing="3">THE LOOP</text>
+<text x="64" y="108" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="34" fill="#e6edf3" font-weight="bold">Capture  →  replay  →  compare  →  prove</text>
+<text x="64" y="140" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="17" fill="#8b949e" font-weight="normal">rp removes the friction between a captured request and a decision.</text>
+<g filter="url(#shadow)">
+<rect x="64" y="178" width="258" height="158" rx="14" fill="#161b22" stroke="#30363d"/>
+<text x="86" y="214" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="bold" fill="#39d0ff">01</text>
+<text x="86" y="244" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="21" fill="#e6edf3" font-weight="bold">CAPTURE</text>
+<text x="86" y="272" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">Burp Copy request, curl,</text>
+<text x="86" y="292" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">URL, or stdin</text>
+<text x="86" y="320" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="12" fill="#39d0ff" font-weight="bold">req.txt / https://…</text>
+</g>
+<path d="M322 257 h20" stroke="#8b949e" stroke-width="2"/><path d="M337 252 l8 5 -8 5" fill="#8b949e"/>
+<g filter="url(#shadow)">
+<rect x="350" y="178" width="258" height="158" rx="14" fill="#161b22" stroke="#30363d"/>
+<text x="372" y="214" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="bold" fill="#58a6ff">02</text>
+<text x="372" y="244" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="21" fill="#e6edf3" font-weight="bold">REPLAY</text>
+<text x="372" y="272" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">Overrides, pre-request</text>
+<text x="372" y="292" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">tokens, proxy, TLS</text>
+<text x="372" y="320" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="12" fill="#58a6ff" font-weight="bold">rp send req.txt</text>
+</g>
+<path d="M608 257 h20" stroke="#8b949e" stroke-width="2"/><path d="M623 252 l8 5 -8 5" fill="#8b949e"/>
+<g filter="url(#shadow)">
+<rect x="636" y="178" width="258" height="158" rx="14" fill="#161b22" stroke="#30363d"/>
+<text x="658" y="214" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="bold" fill="#bc8cff">03</text>
+<text x="658" y="244" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="21" fill="#e6edf3" font-weight="bold">COMPARE</text>
+<text x="658" y="272" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">JSON / HTML / text,</text>
+<text x="658" y="292" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">noise suppressed</text>
+<text x="658" y="320" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="12" fill="#bc8cff" font-weight="bold">rp diff resp_a resp_b</text>
+</g>
+<path d="M894 257 h20" stroke="#8b949e" stroke-width="2"/><path d="M909 252 l8 5 -8 5" fill="#8b949e"/>
+<g filter="url(#shadow)">
+<rect x="922" y="178" width="258" height="158" rx="14" fill="#161b22" stroke="#30363d"/>
+<text x="944" y="214" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="bold" fill="#3fb950">04</text>
+<text x="944" y="244" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="21" fill="#e6edf3" font-weight="bold">PROVE</text>
+<text x="944" y="272" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">Flags, .req/.resp,</text>
+<text x="944" y="292" font-family="Liberation Sans, DejaVu Sans, sans-serif" font-size="13" fill="#8b949e" font-weight="normal">JSON/CSV, exit codes</text>
+<text x="944" y="320" font-family="Liberation Mono, DejaVu Sans Mono, monospace" font-size="12" fill="#3fb950" font-weight="bold">rp fuzz --save-dir out</text>
+</g>
+</svg>

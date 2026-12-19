@@ -1,0 +1,3123 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+rp — raw HTTP repeater, semantic response differ and anomaly-aware fuzzer.
+
+Single-file, stdlib-only tool for the most repeated loop in web pentesting:
+capture a request -> replay it with a tweak -> understand what changed.
+
+Commands:
+  rp send   replay a raw request (Burp copy / URL / stdin) with overrides
+  rp diff   compare two responses, requests, or a mix (JSON / HTML / text aware)
+  rp fuzz   replay a request with many payloads and flag anomalies
+
+Run `rp <command> --help` for options.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import csv
+import difflib
+import gzip
+import hashlib
+import html
+import http.client
+import io
+import json
+import math
+import os
+import re
+import socket
+import ssl
+import sys
+import threading
+import time
+import urllib.parse
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:  # optional, only needed if you want transparent brotli decoding
+    import brotli as _brotli  # type: ignore
+except Exception:  # pragma: no cover - depends on environment
+    try:
+        import brotlicffi as _brotli  # type: ignore
+    except Exception:
+        _brotli = None
+
+
+VERSION = "1.2.0"
+DEFAULT_PORTS = {"http": 80, "https": 443}
+DEFAULT_SCHEME = "https"
+
+# --------------------------------------------------------------------------
+# Terminal colour
+# --------------------------------------------------------------------------
+
+_COLOR = False
+
+
+def set_color(mode: str) -> None:
+    global _COLOR
+    if mode == "always":
+        _COLOR = True
+    elif mode == "never":
+        _COLOR = False
+    else:
+        _COLOR = bool(sys.stdout.isatty()) and not os.environ.get("NO_COLOR")
+
+
+def paint(text: str, *codes: str) -> str:
+    if not _COLOR or not codes:
+        return text
+    return "\x1b[" + ";".join(codes) + "m" + text + "\x1b[0m"
+
+
+def bold(s: str) -> str:
+    return paint(s, "1")
+
+
+def dim(s: str) -> str:
+    return paint(s, "2")
+
+
+def red(s: str) -> str:
+    return paint(s, "31")
+
+
+def green(s: str) -> str:
+    return paint(s, "32")
+
+
+def yellow(s: str) -> str:
+    return paint(s, "33")
+
+
+def blue(s: str) -> str:
+    return paint(s, "34")
+
+
+def cyan(s: str) -> str:
+    return paint(s, "36")
+
+
+def _status_color(status: int) -> str:
+    if 200 <= status < 300:
+        return "32"
+    if 300 <= status < 400:
+        return "36"
+    if 400 <= status < 500:
+        return "33"
+    if 500 <= status < 600:
+        return "31"
+    return "37"
+
+
+# --------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------
+
+
+class RpError(Exception):
+    """Usage / configuration / input error (exit code 2)."""
+
+
+class RequestError(RpError):
+    """Network-level failure while sending a request (exit code 1)."""
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+
+def default_port(scheme: str, port: Optional[int] = None) -> int:
+    return port if port else DEFAULT_PORTS.get(scheme, 443)
+
+
+def format_authority(host: str, port: Optional[int], scheme: str) -> str:
+    if not host:
+        return ""
+    h = host
+    if ":" in h and not h.startswith("["):
+        h = "[" + h + "]"
+    if port and port != DEFAULT_PORTS.get(scheme):
+        return "%s:%d" % (h, port)
+    return h
+
+
+def parse_authority(authority: str) -> Tuple[str, Optional[int]]:
+    """Parse 'host', 'host:port', '[::1]:port' into (host, port)."""
+    a = (authority or "").strip()
+    if not a:
+        return "", None
+    if "://" in a:
+        raise RpError(
+            "invalid host value %r: pass host[:port] (use --scheme for the scheme)"
+            % authority
+        )
+    if a.startswith("["):
+        end = a.find("]")
+        if end == -1:
+            raise RpError("invalid host value: %r" % authority)
+        host = a[1:end]
+        rest = a[end + 1:]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        if rest:
+            raise RpError("invalid host value: %r" % authority)
+        return host, None
+    if a.count(":") == 1:
+        h, p = a.split(":", 1)
+        if not h:
+            raise RpError("invalid host value: %r" % authority)
+        if p.isdigit():
+            return h, int(p)
+        if p == "":
+            return h, None
+        raise RpError("invalid host value %r: port must be numeric" % authority)
+    return a, None
+
+
+def split_head_body(data: bytes) -> Tuple[bytes, bytes]:
+    """Split an HTTP message into head and body at the first blank line."""
+    i = data.find(b"\r\n\r\n")
+    j = data.find(b"\n\n")
+    candidates = []
+    if i != -1:
+        candidates.append((i, 4))
+    if j != -1:
+        candidates.append((j, 2))
+    if not candidates:
+        return data.rstrip(b"\r\n"), b""
+    idx, sep_len = min(candidates, key=lambda x: x[0])
+    return data[:idx], data[idx + sep_len:]
+
+
+# Headers whose values are generated by the server/proxy and must not count as
+# payload reflections (otherwise payload "31" matches the Date header seconds).
+_REFLECTION_IGNORED_HEADERS = {
+    "date", "content-length", "server", "connection", "keep-alive", "transfer-encoding",
+}
+
+
+def _headers_text(resp: "Response", skip: Optional[set] = None) -> str:
+    skip = skip or set()
+    return "\n".join(
+        "%s: %s" % (k, v) for k, v in resp.headers if k.lower() not in skip
+    )
+
+
+def headers_map(headers: Sequence[Tuple[str, str]]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for k, v in headers:
+        out.setdefault(k.lower(), []).append(v)
+    return out
+
+
+def _clip(s: str, limit: int) -> str:
+    if limit and len(s) > limit:
+        return s[:limit] + "... [+%d chars]" % (len(s) - limit)
+    return s
+
+
+# --------------------------------------------------------------------------
+# HTTP request model & parsing
+# --------------------------------------------------------------------------
+
+REQUEST_LINE_RE = re.compile(
+    r"^([!#$%&'*+\-.^_`|~0-9A-Za-z]+)[ \t]+(\S+)[ \t]+(HTTP/\d(?:\.\d)?)[ \t]*$"
+)
+
+
+@dataclass
+class HttpRequest:
+    method: str = "GET"
+    target: str = "/"
+    headers: List[Tuple[str, str]] = field(default_factory=list)
+    body: bytes = b""
+    scheme: str = DEFAULT_SCHEME
+    connect_host: str = ""
+    connect_port: Optional[int] = None
+    version: str = "HTTP/1.1"
+
+    def copy(self) -> "HttpRequest":
+        return HttpRequest(
+            method=self.method,
+            target=self.target,
+            headers=list(self.headers),
+            body=self.body,
+            scheme=self.scheme,
+            connect_host=self.connect_host,
+            connect_port=self.connect_port,
+            version=self.version,
+        )
+
+    def header(self, name: str) -> Optional[str]:
+        lname = name.lower()
+        for k, v in self.headers:
+            if k.lower() == lname:
+                return v
+        return None
+
+    def header_values(self, name: str) -> List[str]:
+        lname = name.lower()
+        return [v for k, v in self.headers if k.lower() == lname]
+
+    def set_header(self, name: str, value: str) -> None:
+        lname = name.lower()
+        first = -1
+        new_headers: List[Tuple[str, str]] = []
+        for k, v in self.headers:
+            if k.lower() == lname:
+                if first == -1:
+                    first = len(new_headers)
+                    new_headers.append((name, value))
+                # drop duplicate occurrences
+            else:
+                new_headers.append((k, v))
+        if first == -1:
+            new_headers.append((name, value))
+        self.headers = new_headers
+
+    def add_header(self, name: str, value: str) -> None:
+        self.headers.append((name, value))
+
+    def remove_header(self, name: str) -> int:
+        lname = name.lower()
+        before = len(self.headers)
+        self.headers = [(k, v) for k, v in self.headers if k.lower() != lname]
+        return before - len(self.headers)
+
+
+def _append_header_line(headers: List[Tuple[str, str]], line: str) -> None:
+    if line == "":
+        return
+    if line[0] in " \t" and headers:
+        k, v = headers[-1]
+        headers[-1] = (k, (v + " " + line.strip()).strip())
+        return
+    if ":" not in line:
+        raise RpError("malformed header line: %r" % line[:100])
+    k, v = line.split(":", 1)
+    k = k.strip()
+    if not k:
+        raise RpError("malformed header line: %r" % line[:100])
+    headers.append((k, v.strip()))
+
+
+def parse_raw_request(data: bytes, default_scheme: str = DEFAULT_SCHEME) -> HttpRequest:
+    """Parse a Burp-style raw HTTP/1.x request (or HTTP/2 pseudo-header text)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    data = data.lstrip(b"\r\n")
+    if not data.strip():
+        raise RpError("empty request")
+    head, body = split_head_body(data)
+    lines = [ln.rstrip(b"\r").decode("latin-1") for ln in head.split(b"\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        raise RpError("empty request")
+
+    headers: List[Tuple[str, str]] = []
+    method: Optional[str] = None
+    target: Optional[str] = None
+    version = "HTTP/1.1"
+    url_scheme: Optional[str] = None
+
+    if lines[0].startswith(":"):
+        # HTTP/2 style block, e.g. ":method: GET" / ":path: /" / ":authority: host"
+        pseudo: Dict[str, str] = {}
+        for ln in lines:
+            if ln.startswith(":"):
+                rest = ln[1:]
+                if ":" not in rest:
+                    raise RpError("malformed pseudo-header: %r" % ln[:100])
+                name, val = rest.split(":", 1)
+                pseudo[":" + name.strip().lower()] = val.strip()
+            else:
+                _append_header_line(headers, ln)
+        method = pseudo.get(":method")
+        target = pseudo.get(":path", "/")
+        url_scheme = pseudo.get(":scheme")
+        if not method:
+            raise RpError("HTTP/2 pseudo-headers contain no :method")
+        if ":authority" in pseudo and not any(k.lower() == "host" for k, _ in headers):
+            headers.insert(0, ("Host", pseudo[":authority"]))
+    else:
+        m = REQUEST_LINE_RE.match(lines[0])
+        if not m:
+            raise RpError("not a raw HTTP request (first line: %r)" % lines[0][:100])
+        method, target, version = m.group(1), m.group(2), m.group(3)
+        for ln in lines[1:]:
+            _append_header_line(headers, ln)
+
+    assert target is not None and method is not None
+    scheme = default_scheme
+    host = ""
+    port: Optional[int] = None
+
+    if target.lower().startswith(("http://", "https://")):
+        try:
+            u = urllib.parse.urlsplit(target)
+            uport = u.port
+        except ValueError as e:
+            raise RpError("invalid request target URL: %s" % e)
+        scheme = u.scheme.lower()
+        host = u.hostname or ""
+        port = uport
+        target = (u.path or "/") + (("?" + u.query) if u.query else "")
+    else:
+        if url_scheme in ("http", "https"):
+            scheme = url_scheme
+        host_value = None
+        for k, v in headers:
+            if k.lower() == "host":
+                host_value = v
+                break
+        if host_value:
+            host, port = parse_authority(host_value)
+            if not url_scheme:
+                if port == 80:
+                    scheme = "http"
+                elif port == 443:
+                    scheme = "https"
+
+    if not target.startswith("/") and target != "*":
+        target = "/" + target
+
+    return HttpRequest(
+        method=method,
+        target=target,
+        headers=headers,
+        body=body,
+        scheme=scheme,
+        connect_host=host,
+        connect_port=port,
+        version=version,
+    )
+
+
+def request_from_url(url: str, method: str = "GET", body: Optional[bytes] = None) -> HttpRequest:
+    try:
+        u = urllib.parse.urlsplit(url)
+        uport = u.port
+    except ValueError as e:
+        raise RpError("invalid URL: %s" % e)
+    scheme = u.scheme.lower()
+    if scheme not in ("http", "https") or not u.hostname:
+        raise RpError("invalid URL (expected http:// or https://): %r" % url)
+    target = u.path or "/"
+    if u.query:
+        target += "?" + u.query
+    headers: List[Tuple[str, str]] = [
+        ("Host", format_authority(u.hostname, uport, scheme)),
+        ("User-Agent", "rp/" + VERSION),
+        ("Accept", "*/*"),
+        ("Accept-Encoding", "gzip, deflate"),
+    ]
+    if u.username is not None:
+        creds = "%s:%s" % (
+            urllib.parse.unquote(u.username),
+            urllib.parse.unquote(u.password or ""),
+        )
+        token = base64.b64encode(creds.encode("utf-8")).decode("ascii")
+        headers.append(("Authorization", "Basic " + token))
+    return HttpRequest(
+        method=method,
+        target=target,
+        headers=headers,
+        body=body or b"",
+        scheme=scheme,
+        connect_host=u.hostname,
+        connect_port=uport,
+        version="HTTP/1.1",
+    )
+
+
+def display_url(req: HttpRequest) -> str:
+    authority = req.header("Host")
+    if not authority:
+        authority = format_authority(req.connect_host, req.connect_port, req.scheme)
+    return "%s://%s%s" % (req.scheme, authority, req.target)
+
+
+def _looks_like_request(data: bytes) -> bool:
+    stripped = data.lstrip(b"\r\n")
+    if not stripped:
+        return False
+    first = stripped.split(b"\n", 1)[0].rstrip(b"\r").decode("latin-1", "replace")
+    if first.startswith(":"):
+        return ":method" in first or ":path" in first
+    return REQUEST_LINE_RE.match(first) is not None
+
+
+# --------------------------------------------------------------------------
+# Request overrides (CLI flags)
+# --------------------------------------------------------------------------
+
+
+def apply_overrides(req: HttpRequest, args: Any) -> HttpRequest:
+    if getattr(args, "method", None):
+        req.method = args.method
+    if getattr(args, "data", None) is not None:
+        req.body = args.data.encode("utf-8")
+        if not getattr(args, "method", None) and req.method.upper() == "GET":
+            req.method = "POST"
+        if req.header("Content-Type") is None:
+            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    for name in getattr(args, "rm_header", None) or []:
+        req.remove_header(name)
+    for spec in getattr(args, "header", None) or []:
+        if ":" not in spec:
+            raise RpError('invalid header (expected "Name: value"): %r' % spec)
+        name, value = spec.split(":", 1)
+        name = name.strip()
+        value = value.lstrip()
+        if not name:
+            raise RpError('invalid header (empty name): %r' % spec)
+        req.set_header(name, value)
+        if name.lower() == "host":
+            h, p = parse_authority(value)
+            if h:
+                req.connect_host = h
+            req.connect_port = p
+    if getattr(args, "cookie", None) is not None:
+        req.set_header("Cookie", args.cookie)
+    if getattr(args, "host", None):
+        h, p = parse_authority(args.host)
+        if not h:
+            raise RpError("invalid --host value: %r" % args.host)
+        req.connect_host = h
+        req.connect_port = p
+        req.set_header("Host", args.host.strip())
+    if getattr(args, "connect_to", None):
+        h, p = parse_authority(args.connect_to)
+        if not h:
+            raise RpError("invalid --connect-to value: %r" % args.connect_to)
+        req.connect_host = h
+        if p:
+            req.connect_port = p
+    if getattr(args, "scheme", None):
+        req.scheme = args.scheme
+    if getattr(args, "path", None):
+        req.target = args.path if args.path.startswith("/") else "/" + args.path
+        if not req.target:
+            req.target = "/"
+    if not req.connect_host:
+        raise RpError(
+            "no destination host: the request has no Host header; "
+            "add one, or pass --host / --connect-to"
+        )
+    if req.connect_port is None:
+        req.connect_port = default_port(req.scheme)
+    return req
+
+
+def read_source_bytes(spec: str) -> bytes:
+    if spec == "-":
+        return sys.stdin.buffer.read()
+    try:
+        with open(spec, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise RpError("cannot read %r: %s" % (spec, e.strerror or e))
+
+
+URL_RE = re.compile(r"^https?://", re.I)
+
+
+def load_request(source: str, args: Any) -> HttpRequest:
+    if URL_RE.match(source):
+        req = request_from_url(source)
+    else:
+        data = read_source_bytes(source)
+        req = parse_raw_request(data)
+    return apply_overrides(req, args)
+
+
+def load_request_plain(source: str, scheme: Optional[str] = None) -> HttpRequest:
+    """Load a request without applying the main command's overrides.
+
+    Used for --pre requests: --path/-d/-H belong to the main request, not to the
+    login/CSRF fetch. --scheme is a transport-wide choice and is applied to raw
+    pre-requests (but not to pre-request URLs, which carry their own scheme).
+    """
+    if URL_RE.match(source):
+        req = request_from_url(source)
+    else:
+        req = parse_raw_request(read_source_bytes(source))
+        if scheme:
+            req.scheme = scheme
+    if not req.connect_host:
+        raise RpError(
+            "pre-request has no destination host: add a Host header or use a URL"
+        )
+    if req.connect_port is None:
+        req.connect_port = default_port(req.scheme)
+    return req
+
+
+_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_VAR_STDIN_ERROR = "the pre-request cannot read from stdin when another input already does"
+
+
+def parse_var_specs(args: Any) -> List[Tuple[str, "re.Pattern", str]]:
+    """Validate --pre/--var/--pre-cookies arguments without any network I/O."""
+    pre = getattr(args, "pre", None)
+    specs = getattr(args, "var", None) or []
+    import_cookies = bool(getattr(args, "pre_cookies", False))
+    if not pre:
+        if specs:
+            raise RpError("--var requires --pre")
+        if import_cookies:
+            raise RpError("--pre-cookies requires --pre")
+        return []
+    compiled: List[Tuple[str, "re.Pattern", str]] = []
+    for spec in specs:
+        if "=" not in spec:
+            raise RpError('invalid --var (expected "NAME=REGEX"): %r' % spec)
+        name, pattern = spec.split("=", 1)
+        name = name.strip()
+        if not _VAR_NAME_RE.match(name):
+            raise RpError("invalid --var name: %r" % name)
+        try:
+            rx = re.compile(pattern, re.S | re.M)
+        except re.error as e:
+            raise RpError("invalid --var regex for %r: %s" % (name, e))
+        compiled.append((name, rx, pattern))
+    return compiled
+
+
+def prepare_pre_request(args: Any, net: "NetOptions") -> Tuple[Dict[str, str], List[str]]:
+    """Send --pre once and extract --var values plus Set-Cookie headers."""
+    compiled = parse_var_specs(args)
+    pre = getattr(args, "pre", None)
+    if not pre:
+        return {}, []
+    try:
+        req = load_request_plain(pre, getattr(args, "scheme", None))
+        resp = send_with_retries(req, net, net.retries)
+    except RequestError as e:
+        raise RequestError("pre-request failed: %s" % e)
+    haystack = resp.text + "\n" + _headers_text(resp)
+    variables: Dict[str, str] = {}
+    for name, rx, pattern in compiled:
+        m = rx.search(haystack)
+        if not m:
+            raise RpError(
+                "pre-request: variable %r not found (regex %r did not match the response)"
+                % (name, pattern)
+            )
+        variables[name] = m.group(1) if m.groups() else m.group(0)
+    set_cookies = resp.cookie_updates or resp.header_values("Set-Cookie")
+    return variables, set_cookies
+
+
+_VAR_TOKEN_RE = re.compile(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
+_VAR_TOKEN_BYTES_RE = re.compile(rb"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}")
+
+
+def apply_template_vars(
+    req: HttpRequest,
+    variables: Dict[str, str],
+    set_cookies: Optional[Sequence[str]] = None,
+    import_cookies: bool = False,
+) -> HttpRequest:
+    """Substitute {{NAME}} placeholders in one pass.
+
+    Single-pass substitution matters: a value that itself looks like {{other}}
+    is inserted literally and is not expanded by a later variable.
+    """
+    if variables:
+        def repl(m: "re.Match") -> str:
+            value = variables.get(m.group(1))
+            return m.group(0) if value is None else value
+
+        def brepl(m: "re.Match") -> bytes:
+            value = variables.get(m.group(1).decode("ascii"))
+            return m.group(0) if value is None else value.encode("utf-8")
+
+        req.target = _VAR_TOKEN_RE.sub(repl, req.target)
+        req.headers = [
+            (_VAR_TOKEN_RE.sub(repl, k), _VAR_TOKEN_RE.sub(repl, v))
+            for k, v in req.headers
+        ]
+        req.body = _VAR_TOKEN_BYTES_RE.sub(brepl, req.body)
+    if import_cookies and set_cookies:
+        merged = _merge_cookies(req.header("Cookie") or "", set_cookies)
+        if merged:
+            req.set_header("Cookie", merged)
+    return req
+
+
+def apply_pre(
+    req: HttpRequest, args: Any, pre: Optional[Tuple[Dict[str, str], List[str]]]
+) -> HttpRequest:
+    if not pre:
+        return req
+    variables, set_cookies = pre
+    return apply_template_vars(
+        req,
+        variables,
+        set_cookies,
+        import_cookies=bool(getattr(args, "pre_cookies", False)),
+    )
+
+
+# --------------------------------------------------------------------------
+# Sending requests
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class NetOptions:
+    proxy: Optional[str] = None
+    verify: bool = False
+    timeout: float = 15.0
+    follow: bool = False
+    retries: int = 0
+    max_redirects: int = 5
+    cafile: Optional[str] = None
+
+
+@dataclass
+class Response:
+    status: int
+    reason: str
+    headers: List[Tuple[str, str]]
+    body: bytes
+    elapsed: float
+    url: str = ""
+    notes: List[str] = field(default_factory=list)
+    cookie_updates: List[str] = field(default_factory=list)
+
+    def header(self, name: str) -> Optional[str]:
+        lname = name.lower()
+        for k, v in self.headers:
+            if k.lower() == lname:
+                return v
+        return None
+
+    def header_values(self, name: str) -> List[str]:
+        lname = name.lower()
+        return [v for k, v in self.headers if k.lower() == lname]
+
+    @property
+    def text(self) -> str:
+        return decode_body(self.body, self.header("Content-Type") or "")
+
+
+def decode_body(body: bytes, content_type: str = "") -> str:
+    m = re.search(r'charset\s*=\s*"?([\w\-]+)"?', content_type or "", re.I)
+    if m:
+        try:
+            return body.decode(m.group(1), errors="replace")
+        except LookupError:
+            pass
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        return body.decode("latin-1")
+
+
+def decompress_body(body: bytes, encoding_header: Optional[str]) -> Tuple[bytes, List[str]]:
+    notes: List[str] = []
+    if not body or not encoding_header:
+        return body, notes
+    encodings = [e.strip().lower() for e in encoding_header.split(",") if e.strip()]
+    data = body
+    for enc in reversed(encodings):
+        if enc in ("identity", "none"):
+            continue
+        try:
+            if enc in ("gzip", "x-gzip"):
+                data = gzip.decompress(data)
+            elif enc == "deflate":
+                try:
+                    data = zlib.decompress(data)
+                except zlib.error:
+                    data = zlib.decompress(data, -zlib.MAX_WBITS)
+            elif enc == "br":
+                if _brotli is None:
+                    notes.append("brotli-compressed body left raw (install 'brotli' to decode)")
+                    return body, notes
+                data = _brotli.decompress(data)
+            else:
+                notes.append("unsupported Content-Encoding %r: body left raw" % enc)
+                return body, notes
+        except Exception as e:
+            notes.append("failed to decode %s body: %s" % (enc, e))
+            return body, notes
+    return data, notes
+
+
+def _supported_encodings() -> set:
+    s = {"gzip", "deflate", "identity"}
+    if _brotli is not None:
+        s.add("br")
+    return s
+
+
+def finalize_headers(req: HttpRequest) -> List[Tuple[str, str]]:
+    """Return the exact header list to put on the wire.
+
+    - ensures a Host header exists
+    - recalculates Content-Length from the actual body
+    - removes Accept-Encoding tokens we cannot decode (e.g. br without brotli)
+    """
+    headers: List[Tuple[str, str]] = [(k, v) for k, v in req.headers]
+    if not any(k.lower() == "host" for k, _ in headers):
+        headers.insert(
+            0, ("Host", format_authority(req.connect_host, req.connect_port, req.scheme))
+        )
+
+    supported = _supported_encodings()
+    filtered: List[Tuple[str, str]] = []
+    for k, v in headers:
+        if k.lower() == "accept-encoding":
+            kept = []
+            for tok in v.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                enc_name = tok.split(";", 1)[0].strip().lower()
+                if enc_name in supported:
+                    kept.append(tok)
+            if not kept:
+                continue
+            v = ", ".join(kept)
+        filtered.append((k, v))
+    headers = filtered
+
+    has_te = any(k.lower() == "transfer-encoding" for k, _ in headers)
+    if not has_te:
+        cl_indexes = [i for i, (k, _) in enumerate(headers) if k.lower() == "content-length"]
+        need_cl = bool(req.body) or req.method.upper() in ("POST", "PUT", "PATCH")
+        if need_cl:
+            new_pair = ("Content-Length", str(len(req.body)))
+            if cl_indexes:
+                headers[cl_indexes[0]] = new_pair
+                for i in reversed(cl_indexes[1:]):
+                    del headers[i]
+            else:
+                headers.append(new_pair)
+        else:
+            for i in reversed(cl_indexes):
+                del headers[i]
+    return headers
+
+
+def _open_connection(
+    req: HttpRequest, opts: NetOptions
+) -> Tuple[http.client.HTTPConnection, bool, Optional[str]]:
+    """Return (connection, use_absolute_form_for_proxy, proxy_authorization)."""
+    port = default_port(req.scheme, req.connect_port)
+    verify_tls = bool(opts.verify or opts.cafile)
+    if req.scheme == "https":
+        if opts.cafile:
+            ctx = ssl.create_default_context(cafile=opts.cafile)
+        else:
+            ctx = ssl.create_default_context()
+        if not verify_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = None
+
+    if opts.proxy:
+        proxy = opts.proxy if "://" in opts.proxy else "http://" + opts.proxy
+        p = urllib.parse.urlsplit(proxy)
+        if p.scheme.lower() != "http" or not p.hostname:
+            raise RequestError("only http:// proxies are supported (got %r)" % opts.proxy)
+        phost = p.hostname
+        pport = p.port or 80
+        auth_header = None
+        if p.username is not None:
+            creds = "%s:%s" % (
+                urllib.parse.unquote(p.username),
+                urllib.parse.unquote(p.password or ""),
+            )
+            auth_header = "Basic " + base64.b64encode(creds.encode("utf-8")).decode("ascii")
+        if req.scheme == "https":
+            conn = http.client.HTTPSConnection(phost, pport, timeout=opts.timeout, context=ctx)
+            tunnel_headers = {"Proxy-Authorization": auth_header} if auth_header else None
+            conn.set_tunnel(req.connect_host, port, headers=tunnel_headers)
+            return conn, False, None
+        conn = http.client.HTTPConnection(phost, pport, timeout=opts.timeout)
+        return conn, True, auth_header
+
+    if req.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            req.connect_host, port, timeout=opts.timeout, context=ctx
+        )
+    else:
+        conn = http.client.HTTPConnection(req.connect_host, port, timeout=opts.timeout)
+    return conn, False, None
+
+
+def _send_once(req: HttpRequest, opts: NetOptions) -> Response:
+    headers = finalize_headers(req)
+    target = req.target or "/"
+    port = default_port(req.scheme, req.connect_port)
+    try:
+        conn, absolute_form, proxy_auth = _open_connection(req, opts)
+    except RequestError:
+        raise
+    except (OSError, ValueError, ssl.SSLError) as e:
+        raise RequestError("connection setup failed: %s" % e)
+    if absolute_form:
+        request_target = "%s://%s%s" % (
+            req.scheme,
+            format_authority(req.connect_host, port, req.scheme),
+            target,
+        )
+        if proxy_auth and not any(k.lower() == "proxy-authorization" for k, _ in headers):
+            headers = headers + [("Proxy-Authorization", proxy_auth)]
+    else:
+        request_target = target
+
+    start = time.perf_counter()
+    try:
+        conn.putrequest(
+            req.method, request_target, skip_host=True, skip_accept_encoding=True
+        )
+        for k, v in headers:
+            conn.putheader(k, v)
+        conn.endheaders(req.body if req.body else None)
+        raw = conn.getresponse()
+        body = raw.read()
+        elapsed = time.perf_counter() - start
+        status = raw.status
+        reason = raw.reason or ""
+        resp_headers = list(raw.getheaders())
+    except RequestError:
+        raise
+    except (socket.timeout, TimeoutError):
+        raise RequestError("timed out after %gs" % opts.timeout)
+    except ConnectionRefusedError:
+        raise RequestError("connection refused by %s:%d" % (req.connect_host, port))
+    except socket.gaierror as e:
+        raise RequestError("DNS resolution failed for %r: %s" % (req.connect_host, e))
+    except ssl.SSLError as e:
+        raise RequestError("TLS error: %s" % e)
+    except (http.client.HTTPException, OSError, ValueError, UnicodeError) as e:
+        raise RequestError("%s: %s" % (type(e).__name__, e))
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    enc = None
+    for k, v in resp_headers:
+        if k.lower() == "content-encoding":
+            enc = v
+            break
+    body, notes = decompress_body(body, enc)
+
+    return Response(
+        status=status,
+        reason=reason,
+        headers=resp_headers,
+        body=body,
+        elapsed=elapsed,
+        url=display_url(req),
+        notes=notes,
+    )
+
+
+def _merge_cookies(cookie_header: str, set_cookies: Sequence[str]) -> str:
+    jar: Dict[str, str] = {}
+    if cookie_header:
+        for part in cookie_header.split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" in part:
+                k, v = part.split("=", 1)
+                jar[k.strip()] = v.strip()
+            else:
+                jar[part] = ""
+    for sc in set_cookies:
+        pair = sc.split(";", 1)[0].strip()
+        if "=" in pair:
+            k, v = pair.split("=", 1)
+            jar[k.strip()] = v.strip()
+    return "; ".join("%s=%s" % (k, v) for k, v in jar.items())
+
+
+def _build_redirect_request(
+    current: HttpRequest, resp: Response, location: str, opts: NetOptions
+) -> HttpRequest:
+    try:
+        new_url = urllib.parse.urljoin(resp.url, location)
+        u = urllib.parse.urlsplit(new_url)
+        uport = u.port
+    except ValueError as e:
+        raise RequestError("invalid redirect Location %r: %s" % (location, e))
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise RequestError("unsupported redirect Location: %r" % location)
+
+    old_origin = (current.scheme, (current.connect_host or "").lower(), current.connect_port)
+    new = current.copy()
+    new.scheme = u.scheme
+    new.connect_host = u.hostname
+    new.connect_port = uport or default_port(u.scheme)
+    new.target = (u.path or "/") + (("?" + u.query) if u.query else "")
+    new.set_header("Host", format_authority(u.hostname, uport, u.scheme))
+    new_origin = (new.scheme, new.connect_host.lower(), new.connect_port)
+
+    if new_origin != old_origin:
+        new.remove_header("authorization")
+        new.remove_header("cookie")
+
+    if resp.status in (301, 302, 303) and new.method.upper() != "HEAD":
+        new.method = "GET"
+        new.body = b""
+        for hname in ("content-type", "content-length", "transfer-encoding"):
+            new.remove_header(hname)
+
+    if new_origin == old_origin:
+        set_cookies = resp.header_values("set-cookie")
+        if set_cookies:
+            merged = _merge_cookies(current.header("cookie") or "", set_cookies)
+            if merged:
+                new.set_header("Cookie", merged)
+    return new
+
+
+def send_request(req: HttpRequest, opts: NetOptions) -> Response:
+    current = req
+    total = 0.0
+    hop = 0
+    max_hops = max(0, opts.max_redirects) if opts.follow else 0
+    visited = {display_url(req)}
+    cookie_updates: List[str] = []
+
+    def finish(resp: Response) -> Response:
+        resp.elapsed = total
+        resp.cookie_updates = list(cookie_updates)
+        return resp
+
+    while True:
+        resp = _send_once(current, opts)
+        total += resp.elapsed
+        cookie_updates.extend(resp.header_values("Set-Cookie"))
+        if not opts.follow or resp.status not in (301, 302, 303, 307, 308):
+            return finish(resp)
+        location = resp.header("Location")
+        if not location:
+            return finish(resp)
+        if hop >= max_hops:
+            resp.notes.append("maximum redirects reached (%d)" % max_hops)
+            return finish(resp)
+        next_req = _build_redirect_request(current, resp, location, opts)
+        next_url = display_url(next_req)
+        if next_url in visited:
+            resp.notes.append("redirect loop detected at %s" % next_url)
+            return finish(resp)
+        visited.add(next_url)
+        current = next_req
+        hop += 1
+
+
+def send_with_retries(req: HttpRequest, opts: NetOptions, retries: int = 0) -> Response:
+    attempts = max(0, int(retries)) + 1
+    last: Optional[RequestError] = None
+    for _ in range(attempts):
+        try:
+            return send_request(req, opts)
+        except RequestError as e:
+            last = e
+    assert last is not None
+    raise last
+
+
+# --------------------------------------------------------------------------
+# Response parsing / rendering
+# --------------------------------------------------------------------------
+
+
+def _dechunk(data: bytes) -> bytes:
+    """Decode a chunked body (used when reading raw response files from disk)."""
+    out = bytearray()
+    i = 0
+    n = len(data)
+    while i < n:
+        j = data.find(b"\r\n", i)
+        if j == -1:
+            j = data.find(b"\n", i)
+            if j == -1:
+                return data  # no chunk-size line: not chunked framing
+            line_end, skip = j, 1
+        else:
+            line_end, skip = j, 2
+        size_token = data[i:line_end].split(b";", 1)[0].strip()
+        try:
+            size = int(size_token, 16)
+        except ValueError:
+            return data  # not valid chunked framing: keep as-is
+        i = line_end + skip
+        if size == 0:
+            break
+        out += data[i:i + size]
+        i += size
+        if data[i:i + 2] == b"\r\n":
+            i += 2
+        elif data[i:i + 1] == b"\n":
+            i += 1
+    return bytes(out)
+
+
+def parse_raw_response(data: bytes) -> Response:
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    stripped = data.lstrip(b"\r\n")
+    head, body = split_head_body(stripped)
+    lines = [ln.rstrip(b"\r").decode("latin-1") for ln in head.split(b"\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        raise RpError("empty response")
+    m = re.match(r"^(HTTP/\d(?:\.\d)?)[ \t]+(\d{3})(?:[ \t]+(.*))?$", lines[0])
+    if not m:
+        raise RpError("not a raw HTTP response (first line: %r)" % lines[0][:100])
+    status = int(m.group(2))
+    reason = (m.group(3) or "").strip()
+    headers: List[Tuple[str, str]] = []
+    for ln in lines[1:]:
+        _append_header_line(headers, ln)
+    enc = None
+    chunked = False
+    for k, v in headers:
+        lk = k.lower()
+        if lk == "content-encoding":
+            enc = v
+        elif lk == "transfer-encoding" and "chunked" in v.lower():
+            chunked = True
+    if chunked:
+        body = _dechunk(body)
+    body, notes = decompress_body(body, enc)
+    return Response(status=status, reason=reason, headers=headers, body=body, elapsed=0.0, notes=notes)
+
+
+def format_response_raw(resp: Response) -> bytes:
+    """Serialize a response (decoded body) so it can be saved and re-parsed by rp diff."""
+    headers: List[Tuple[str, str]] = []
+    had_length = False
+    for k, v in resp.headers:
+        lk = k.lower()
+        if lk == "content-length":
+            had_length = True
+            continue
+        if lk in ("content-encoding", "transfer-encoding"):
+            continue
+        headers.append((k, v))
+    if resp.body or had_length:
+        headers.append(("Content-Length", str(len(resp.body))))
+    head = "HTTP/1.1 %d %s\r\n" % (resp.status, resp.reason)
+    head += "".join("%s: %s\r\n" % (k, v) for k, v in headers)
+    head += "\r\n"
+    try:
+        head_bytes = head.encode("latin-1")
+    except UnicodeEncodeError:
+        head_bytes = head.encode("utf-8")
+    return head_bytes + resp.body
+
+
+def _is_binary(body: bytes) -> bool:
+    return b"\x00" in body[:4096]
+
+
+def _strip_bom(text: str) -> str:
+    return text.lstrip("\ufeff")
+
+
+def _pretty_json_text(text: str) -> Optional[str]:
+    s = _strip_bom(text).strip()
+    if not s or s[0] not in "{[":
+        return None
+    try:
+        obj = json.loads(s)
+    except Exception:
+        return None
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
+def render_response(resp: Response, args: Any) -> str:
+    text = resp.text
+    if getattr(args, "pretty", False):
+        pretty = _pretty_json_text(text)
+        if pretty is not None:
+            text = pretty
+    chunks: List[str] = []
+    if not args.body_only:
+        status_line = ("HTTP/1.1 %d %s" % (resp.status, resp.reason)).rstrip()
+        chunks.append(paint(status_line, _status_color(resp.status), "1"))
+        for k, v in resp.headers:
+            chunks.append("%s: %s" % (cyan(k), v))
+        if not args.headers_only:
+            chunks.append("")
+    if not args.headers_only:
+        if _is_binary(resp.body) and getattr(args, "pretty", False) is False and not args.body_only:
+            chunks.append(dim("[binary body: %d bytes; use -o FILE to save it]" % len(resp.body)))
+        elif _is_binary(resp.body) and _pretty_json_text(text) is None:
+            chunks.append(dim("[binary body: %d bytes; use -o FILE to save it]" % len(resp.body)))
+        else:
+            chunks.append(text)
+    out = "\n".join(chunks)
+    if not out.endswith("\n"):
+        out += "\n"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Diff engine
+# --------------------------------------------------------------------------
+
+_DYN_PATTERNS = [
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?"),
+    re.compile(r"\b[0-9a-fA-F]{16,}\b"),
+    re.compile(r"\b[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])"),
+]
+
+
+def normalize_dynamic(s: str) -> str:
+    for i, pat in enumerate(_DYN_PATTERNS):
+        s = pat.sub("<DYN%d>" % i, s)
+    return s
+
+
+def _sample_text(s: str, limit: int) -> str:
+    """Take a head/middle/tail sample so changes late in huge bodies still count."""
+    if len(s) <= limit:
+        return s
+    part = max(1, limit // 3)
+    mid = len(s) // 2
+    return s[:part] + s[mid - part // 2: mid + part // 2] + s[-part:]
+
+
+def similarity_ratio(a: str, b: str, limit: int = 20000) -> float:
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    a = _sample_text(a, limit)
+    b = _sample_text(b, limit)
+    if a == b:
+        # the full strings differ, but only outside the sampled regions
+        return 0.999
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    return min(ratio, 0.999) if ratio >= 1.0 else ratio
+
+
+_BLOCK_TAGS = {
+    "address", "article", "aside", "blockquote", "br", "dd", "div", "dl", "dt",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4",
+    "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
+    "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "ul",
+}
+
+
+class _HtmlTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip += 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag: str, attrs: Any) -> None:
+        if tag.lower() in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in ("script", "style", "noscript", "template"):
+            if self._skip > 0:
+                self._skip -= 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip == 0:
+            self.parts.append(data)
+
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def extract_text_lines(html_text: str) -> List[str]:
+    parser = _HtmlTextExtractor()
+    try:
+        parser.feed(html_text)
+        parser.close()
+        raw = parser.text()
+    except Exception:
+        raw = html.unescape(re.sub(r"<[^>]+>", "\n", html_text))
+    lines: List[str] = []
+    for ln in raw.splitlines():
+        ln = re.sub(r"[ \t\r\f\v\u00a0]+", " ", ln).strip()
+        if ln:
+            lines.append(ln)
+    return lines
+
+
+_HTML_START_RE = re.compile(
+    r"^\s*<(?:!doctype\s+html|html|head|body|div|table|form|p|h[1-6]|ul|ol|"
+    r"section|article|main|nav|header|footer|title|span|a|meta|script|style)[\s>/]"
+)
+
+
+def _looks_html(resp: Response, text: str) -> bool:
+    ct = (resp.header("Content-Type") or "").lower()
+    if "html" in ct:
+        return True
+    head = text.lstrip()[:1024].lower()
+    if not head:
+        return False
+    return bool(_HTML_START_RE.match(head)) or "<html" in head[:300] or "<body" in head[:512]
+
+
+def _try_parse_json(text: str) -> Tuple[bool, Any]:
+    s = _strip_bom(text).strip()
+    if not s or s[0] not in "{[":
+        return False, None
+    try:
+        return True, json.loads(s)
+    except Exception:
+        return False, None
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _canonical_json(obj: Any, key_ignored: Optional[Callable[[str], bool]], ignore_dynamic: bool) -> str:
+    def norm(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {
+                k: norm(v)
+                for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))
+                if not (key_ignored and key_ignored(str(k)))
+            }
+        if isinstance(x, list):
+            return [norm(v) for v in x]
+        if isinstance(x, str) and ignore_dynamic:
+            return normalize_dynamic(x)
+        return x
+
+    return json.dumps(norm(obj), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+@dataclass
+class Change:
+    op: str  # '~', '+', '-'
+    path: str
+    old: Any = None
+    new: Any = None
+
+
+_KEY_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+
+
+def _fmt_key(k: Any) -> str:
+    ks = str(k)
+    if _KEY_RE.match(ks):
+        return "." + ks
+    return "[" + json.dumps(ks, ensure_ascii=False) + "]"
+
+
+class _JsonDiffer:
+    def __init__(self, key_ignored: Callable[[str], bool], ignore_dynamic: bool) -> None:
+        self.changes: List[Change] = []
+        self.ignored = 0
+        self._key_ignored = key_ignored
+        self._ignore_dynamic = ignore_dynamic
+
+    def walk(self, a: Any, b: Any, path: str = "$") -> None:
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k, va in a.items():
+                p = path + _fmt_key(k)
+                if k in b:
+                    if self._key_ignored(str(k)):
+                        if not _json_equal(va, b[k]):
+                            self.ignored += 1
+                    else:
+                        self.walk(va, b[k], p)
+                else:
+                    if self._key_ignored(str(k)):
+                        self.ignored += 1
+                    else:
+                        self.changes.append(Change("-", p, old=va))
+            for k, vb in b.items():
+                if k not in a:
+                    if self._key_ignored(str(k)):
+                        self.ignored += 1
+                    else:
+                        self.changes.append(Change("+", path + _fmt_key(k), new=vb))
+            return
+        if isinstance(a, list) and isinstance(b, list):
+            for i in range(min(len(a), len(b))):
+                self.walk(a[i], b[i], "%s[%d]" % (path, i))
+            if len(a) > len(b):
+                for i in range(len(b), len(a)):
+                    self.changes.append(Change("-", "%s[%d]" % (path, i), old=a[i]))
+            elif len(b) > len(a):
+                for i in range(len(a), len(b)):
+                    self.changes.append(Change("+", "%s[%d]" % (path, i), new=b[i]))
+            return
+        if _json_equal(a, b):
+            return
+        if (
+            self._ignore_dynamic
+            and isinstance(a, str)
+            and isinstance(b, str)
+            and normalize_dynamic(a) == normalize_dynamic(b)
+        ):
+            self.ignored += 1
+            return
+        self.changes.append(Change("~", path, old=a, new=b))
+
+
+def _fmt_json_value(v: Any, limit: int = 160) -> str:
+    try:
+        s = json.dumps(v, ensure_ascii=False)
+    except Exception:
+        s = repr(v)
+    return _clip(s, limit)
+
+
+def _fmt_json_change(c: Change) -> str:
+    if c.op == "~":
+        return "  %s %s: %s -> %s" % (
+            yellow("~"), cyan(c.path), red(_fmt_json_value(c.old)), green(_fmt_json_value(c.new))
+        )
+    if c.op == "+":
+        return "  %s %s: %s" % (green("+"), cyan(c.path), green(_fmt_json_value(c.new)))
+    return "  %s %s: %s" % (red("-"), cyan(c.path), red(_fmt_json_value(c.old)))
+
+
+def _unified_diff_plain(
+    la: Sequence[str], lb: Sequence[str], args: Any, budget: Optional[int]
+) -> Tuple[List[str], int]:
+    """Return (plain unified diff lines, suppressed line count)."""
+    out: List[str] = []
+    suppressed = 0
+    width = max(0, int(getattr(args, "line_width", 400)))
+    context = max(0, int(getattr(args, "context", 3)))
+    ud = difflib.unified_diff(la, lb, fromfile="A", tofile="B", lineterm="", n=context)
+    for raw in ud:
+        if budget is not None and len(out) >= budget:
+            suppressed += 1
+            continue
+        line = raw
+        if width and len(raw) > width:
+            line = raw[:width] + "... [+%d chars]" % (len(raw) - width)
+        out.append(line)
+    return out, suppressed
+
+
+def _section_line(label: str, text: str) -> str:
+    return "%-7s: %s" % (label, text)
+
+
+def _colorize_diff_line(raw: str) -> str:
+    # Only the actual file headers are dim: an added line whose content starts
+    # with "++" also produces a diff line starting with "+++" and must stay green.
+    if raw in ("--- A", "+++ B"):
+        return dim(raw)
+    if raw.startswith("@@"):
+        return cyan(raw)
+    if raw.startswith("+"):
+        return green(raw)
+    if raw.startswith("-"):
+        return red(raw)
+    return raw
+
+
+@dataclass
+class BodyDiff:
+    mode: str
+    different: bool
+    similarity: float
+    summary: str
+    changes: List[Change] = field(default_factory=list)
+    ignored: int = 0
+    detail: List[str] = field(default_factory=list)  # rendered lines for humans
+    diff_lines: List[str] = field(default_factory=list)  # plain unified diff lines
+    suppressed: int = 0
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+
+def compute_body_diff(a: Response, b: Response, args: Any) -> BodyDiff:
+    """Compare two response bodies, producing a structured and rendered result."""
+    ta, tb = a.text, b.text
+    raw_equal = a.body == b.body
+    binary = _is_binary(a.body) or _is_binary(b.body)
+    ignore_dynamic = bool(getattr(args, "ignore_dynamic", False))
+    ignore_patterns = [re.compile(p, re.I) for p in (getattr(args, "ignore_key", None) or [])]
+
+    def key_ignored(k: str) -> bool:
+        return any(p.search(k) for p in ignore_patterns)
+
+    mode = args.mode
+    ja = jb = None
+    if mode in ("auto", "json"):
+        oka, ja = _try_parse_json(ta)
+        okb, jb = _try_parse_json(tb)
+        if oka and okb:
+            mode = "json"
+        elif mode == "json":
+            raise RpError("--mode json: response body is not valid JSON")
+        elif binary:
+            mode = "binary"
+        elif _looks_html(a, ta) or _looks_html(b, tb):
+            mode = "html"
+        else:
+            mode = "text"
+    elif binary:
+        mode = "binary"
+
+    max_lines = int(getattr(args, "max_lines", 400))
+    budget: Optional[int] = max_lines if max_lines > 0 else None
+
+    if mode == "json":
+        differ = _JsonDiffer(key_ignored, ignore_dynamic)
+        differ.walk(ja, jb, "$")
+        changes = differ.changes
+        canon_a = _canonical_json(ja, key_ignored, ignore_dynamic)
+        canon_b = _canonical_json(jb, key_ignored, ignore_dynamic)
+        sim = similarity_ratio(canon_a, canon_b)
+        different = bool(changes)
+        counts = {"~": 0, "+": 0, "-": 0}
+        for c in changes:
+            counts[c.op] += 1
+        parts = []
+        if counts["~"]:
+            parts.append("%d changed" % counts["~"])
+        if counts["+"]:
+            parts.append("%d added" % counts["+"])
+        if counts["-"]:
+            parts.append("%d removed" % counts["-"])
+        summary = "JSON · " + (", ".join(parts) if parts else "no structural changes")
+        summary += " · similarity %.1f%%" % (sim * 100.0)
+        if differ.ignored:
+            summary += " · %d dynamic/ignored value(s) skipped" % differ.ignored
+        bd = BodyDiff(
+            mode="json", different=different, similarity=sim, summary=summary,
+            changes=changes, ignored=differ.ignored,
+        )
+        if not different and not raw_equal:
+            if differ.ignored:
+                bd.detail.append(dim("  (raw bodies differ only in ignored dynamic/key values)"))
+                bd.meta["raw_equal"] = False
+                bd.meta["raw_diff_only_ignored"] = True
+            else:
+                bd.detail.append(dim("  (raw bytes differ only in formatting / key order)"))
+                bd.meta["raw_equal"] = False
+                bd.meta["raw_diff_only_formatting"] = True
+        shown = changes if budget is None else changes[:budget]
+        bd.detail.extend(_fmt_json_change(c) for c in shown)
+        bd.suppressed = len(changes) - len(shown)
+        if bd.suppressed:
+            bd.detail.append(
+                dim("  ... (%d more changes suppressed; --max-lines 0 for all)" % bd.suppressed)
+            )
+        return bd
+
+    if mode == "html":
+        vis_a = extract_text_lines(ta)
+        vis_b = extract_text_lines(tb)
+        if ignore_dynamic:
+            vis_a = [normalize_dynamic(x) for x in vis_a]
+            vis_b = [normalize_dynamic(x) for x in vis_b]
+        na = normalize_dynamic(ta) if ignore_dynamic else ta
+        nb = normalize_dynamic(tb) if ignore_dynamic else tb
+        raw_same = na == nb
+        text_same = vis_a == vis_b
+        sim = similarity_ratio("\n".join(vis_a), "\n".join(vis_b))
+        suffix = " · dynamic values normalized" if ignore_dynamic else ""
+        meta: Dict[str, Any] = {
+            "visible_text_equal": text_same,
+            "markup_different": not raw_same,
+            "raw_equal": raw_equal,
+        }
+        if ignore_dynamic:
+            meta["dynamic_values_normalized"] = True
+        if raw_same:
+            return BodyDiff(
+                mode="html", different=False, similarity=1.0,
+                summary="HTML (visible text) · no differences · similarity 100.0%" + suffix,
+                meta=meta,
+            )
+        if not text_same:
+            added = removed = 0
+            sm = difflib.SequenceMatcher(None, vis_a, vis_b, autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag in ("replace", "delete"):
+                    removed += i2 - i1
+                if tag in ("replace", "insert"):
+                    added += j2 - j1
+            summary = "HTML (visible text) · +%d/-%d lines · similarity %.1f%%" % (
+                added, removed, sim * 100.0
+            ) + suffix
+            if raw_equal:
+                summary += " · raw bytes equal"
+            diff_lines, suppressed = _unified_diff_plain(vis_a, vis_b, args, budget)
+            bd = BodyDiff(
+                mode="html", different=True, similarity=sim, summary=summary,
+                diff_lines=diff_lines, suppressed=suppressed, meta=meta,
+            )
+            bd.detail = [_colorize_diff_line(x) for x in diff_lines]
+            if suppressed:
+                bd.detail.append(
+                    dim("  ... (%d more diff lines suppressed; --max-lines 0 for all)" % suppressed)
+                )
+            return bd
+
+        # visible text identical, markup differs -> bounded raw HTML diff as a hint
+        summary = (
+            "HTML (visible text) · visible text unchanged · markup differs · "
+            "similarity 100.0%" + suffix
+        )
+        raw_budget = 40 if budget is None else min(budget, 40)
+        raw_la = na.splitlines()
+        raw_lb = nb.splitlines()
+        diff_lines, suppressed = _unified_diff_plain(raw_la, raw_lb, args, raw_budget)
+        bd = BodyDiff(
+            mode="html", different=True, similarity=1.0, summary=summary,
+            diff_lines=diff_lines, suppressed=suppressed, meta=meta,
+        )
+        bd.detail.append(dim("  raw markup diff (bounded):"))
+        bd.detail.extend(_colorize_diff_line(x) for x in diff_lines)
+        if suppressed:
+            bd.detail.append(dim("  ... (%d more raw lines suppressed)" % suppressed))
+        return bd
+
+    if mode == "text":
+        na = normalize_dynamic(ta) if ignore_dynamic else ta
+        nb = normalize_dynamic(tb) if ignore_dynamic else tb
+        different = na != nb
+        sim = similarity_ratio(na, nb)
+        suffix = " · dynamic values normalized" if ignore_dynamic else ""
+        meta = {"raw_equal": raw_equal, "chars_a": len(na), "chars_b": len(nb)}
+        if ignore_dynamic:
+            meta["dynamic_values_normalized"] = True
+        if not different:
+            return BodyDiff(
+                mode="text", different=False, similarity=1.0,
+                summary="text · no differences · similarity 100.0%" + suffix, meta=meta,
+            )
+        summary = "text · similarity %.1f%% · %d -> %d chars" % (sim * 100.0, len(na), len(nb)) + suffix
+        diff_lines: List[str] = []
+        suppressed = 0
+        note = ""
+        la = na.splitlines()
+        lb = nb.splitlines()
+        if la != lb:
+            diff_lines, suppressed = _unified_diff_plain(la, lb, args, budget)
+        else:
+            note = "  (bodies differ only in line endings / trailing newline)"
+        bd = BodyDiff(
+            mode="text", different=True, similarity=sim, summary=summary,
+            diff_lines=diff_lines, suppressed=suppressed, meta=meta,
+        )
+        bd.detail = [_colorize_diff_line(x) for x in diff_lines]
+        if note:
+            bd.detail.append(dim(note))
+            bd.meta["only_line_endings"] = True
+        if suppressed:
+            bd.detail.append(
+                dim("  ... (%d more diff lines suppressed; --max-lines 0 for all)" % suppressed)
+            )
+        return bd
+
+    # binary
+    same = a.body == b.body
+    ha = hashlib.sha256(a.body).hexdigest()[:16]
+    hb = hashlib.sha256(b.body).hexdigest()[:16]
+    meta = {"sha256_a": ha, "sha256_b": hb, "length_a": len(a.body), "length_b": len(b.body)}
+    if same:
+        return BodyDiff(
+            mode="binary", different=False, similarity=1.0,
+            summary="binary · %d B · sha256 %s (same)" % (len(a.body), ha), meta=meta,
+        )
+    sim = similarity_ratio(
+        a.body[:20000].decode("latin-1"), b.body[:20000].decode("latin-1")
+    )
+    return BodyDiff(
+        mode="binary", different=True, similarity=sim,
+        summary="binary · %d B vs %d B · similarity %.1f%% · sha256 %s vs %s" % (
+            len(a.body), len(b.body), sim * 100.0, ha, hb
+        ),
+        meta=meta,
+    )
+
+
+def render_body_diff(a: Response, b: Response, args: Any) -> Tuple[List[str], bool]:
+    """Human-readable body diff lines plus semantic difference flag."""
+    bd = compute_body_diff(a, b, args)
+    return [_section_line("Body", bd.summary)] + bd.detail, bd.different
+
+
+def diff_headers(
+    ha: Sequence[Tuple[str, str]], hb: Sequence[Tuple[str, str]], ignore: set
+) -> List[Tuple[str, str, Optional[str], Optional[str]]]:
+    """Return list of (op, display_name, old, new)."""
+    a_pairs: Dict[str, Tuple[str, List[str]]] = {}
+    b_pairs: Dict[str, Tuple[str, List[str]]] = {}
+    for k, v in ha:
+        lk = k.lower()
+        if lk not in a_pairs:
+            a_pairs[lk] = (k, [])
+        a_pairs[lk][1].append(v)
+    for k, v in hb:
+        lk = k.lower()
+        if lk not in b_pairs:
+            b_pairs[lk] = (k, [])
+        b_pairs[lk][1].append(v)
+    names = list(a_pairs.keys()) + [n for n in b_pairs.keys() if n not in a_pairs]
+    changes: List[Tuple[str, str, Optional[str], Optional[str]]] = []
+    for lname in names:
+        if lname in ignore:
+            continue
+        ap = a_pairs.get(lname)
+        bp = b_pairs.get(lname)
+        if ap is not None and bp is not None:
+            if ap[1] == bp[1]:
+                continue
+            changes.append(("~", ap[0], " | ".join(ap[1]), " | ".join(bp[1])))
+        elif ap is not None:
+            changes.append(("-", ap[0], " | ".join(ap[1]), None))
+        else:
+            assert bp is not None
+            changes.append(("+", bp[0], None, " | ".join(bp[1])))
+    return changes
+
+
+@dataclass
+class LoadedSource:
+    label: str
+    response: Response
+    request: Optional[HttpRequest] = None
+
+
+def load_diff_source(
+    spec: str,
+    args: Any,
+    net: NetOptions,
+    pre: Optional[Tuple[Dict[str, str], List[str]]] = None,
+) -> LoadedSource:
+    if URL_RE.match(spec):
+        req = apply_pre(load_request(spec, args), args, pre)
+        resp = send_with_retries(req, net, net.retries)
+        return LoadedSource(label="", response=resp, request=req)
+    data = read_source_bytes(spec)
+    stripped = data.lstrip(b"\r\n")
+    if stripped.startswith(b"HTTP/"):
+        return LoadedSource(label=spec, response=parse_raw_response(data), request=None)
+    if _looks_like_request(data):
+        req = apply_pre(apply_overrides(parse_raw_request(data), args), args, pre)
+        resp = send_with_retries(req, net, net.retries)
+        return LoadedSource(label=spec, response=resp, request=req)
+    raise RpError(
+        "%r is neither an HTTP response nor a raw HTTP request "
+        "(URLs must start with http:// or https://)" % spec
+    )
+
+
+def _render_source_pair(la: LoadedSource, lb: LoadedSource) -> List[str]:
+    rows: List[Dict[str, Any]] = []
+    for tag, src in (("A", la), ("B", lb)):
+        req = src.request
+        reqdesc = "%s %s" % (req.method, display_url(req)) if req is not None else ""
+        resp = src.response
+        rows.append({
+            "tag": tag,
+            "label": src.label,
+            "req": reqdesc,
+            "status": ("%d %s" % (resp.status, resp.reason)).strip(),
+            "size": "%d B" % len(resp.body),
+            "code": resp.status,
+        })
+    columns = ["tag", "label", "req", "status", "size"]
+    widths = {c: max(len(r[c]) for r in rows) for c in columns[:-1]}
+    # omit optional columns that are empty for both sides (e.g. no request/URL label)
+    columns = [c for c in columns if c in ("tag", "size") or widths.get(c, 0) > 0]
+    lines: List[str] = []
+    for r in rows:
+        parts: List[str] = []
+        for c in columns:
+            val = r[c]
+            if c == "tag":
+                parts.append(bold(val))
+            elif c == "status":
+                parts.append(paint(val.ljust(widths[c]), _status_color(r["code"])))
+            elif c == "size":
+                parts.append(val)
+            else:
+                parts.append(val.ljust(widths[c]))
+        lines.append(("  " + "  ".join(parts)).rstrip())
+    return lines
+
+
+@dataclass
+class DiffReport:
+    different: bool
+    human_lines: List[str]
+    data: Dict[str, Any]
+
+
+def _source_dict(src: LoadedSource) -> Dict[str, Any]:
+    resp = src.response
+    out: Dict[str, Any] = {
+        "label": src.label,
+        "status": resp.status,
+        "reason": resp.reason,
+        "length": len(resp.body),
+        "elapsed_ms": round(resp.elapsed * 1000.0, 1),
+        "headers": [[k, v] for k, v in resp.headers],
+    }
+    if src.request is not None:
+        out["request"] = {
+            "method": src.request.method,
+            "url": display_url(src.request),
+        }
+    return out
+
+
+def _body_diff_dict(bd: BodyDiff) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "mode": bd.mode,
+        "different": bd.different,
+        "similarity": round(bd.similarity, 4),
+        "summary": bd.summary,
+        "ignored": bd.ignored,
+    }
+    if bd.changes:
+        out["changes"] = [
+            {"op": c.op, "path": c.path, "a": c.old, "b": c.new} for c in bd.changes
+        ]
+    if bd.diff_lines:
+        out["diff"] = list(bd.diff_lines)
+    if bd.suppressed:
+        out["suppressed"] = bd.suppressed
+    if bd.meta:
+        out["meta"] = bd.meta
+    return out
+
+
+def build_diff_report(la: LoadedSource, lb: LoadedSource, args: Any) -> DiffReport:
+    a, b = la.response, lb.response
+    out: List[str] = []
+    out.extend(_render_source_pair(la, lb))
+    out.append("")
+
+    sa = ("%d %s" % (a.status, a.reason)).strip()
+    sb = ("%d %s" % (b.status, b.reason)).strip()
+    status_diff = a.status != b.status or a.reason != b.reason
+    if status_diff:
+        out.append(_section_line("Status", "%s -> %s" % (red(sa), green(sb))))
+    else:
+        out.append(_section_line("Status", "%s (same)" % sa))
+
+    ignore: set = (
+        set()
+        if getattr(args, "all_headers", False)
+        else {"date", "content-length", "content-encoding", "transfer-encoding"}
+    )
+    for n in getattr(args, "ignore_header", None) or []:
+        ignore.add(n.strip().lower())
+    hchanges = diff_headers(a.headers, b.headers, ignore)
+    if not hchanges:
+        out.append(_section_line("Headers", dim("no differences")))
+    else:
+        out.append(_section_line("Headers", "%d difference(s)" % len(hchanges)))
+        for op, name, old, new in hchanges:
+            if op == "~":
+                out.append(
+                    "  %s %s: %s -> %s"
+                    % (yellow("~"), name, red(_clip(old or "", 200)), green(_clip(new or "", 200)))
+                )
+            elif op == "+":
+                out.append("  %s %s: %s" % (green("+"), name, green(_clip(new or "", 200))))
+            else:
+                out.append("  %s %s: %s" % (red("-"), name, red(_clip(old or "", 200))))
+
+    bd = compute_body_diff(a, b, args)
+    out.append(_section_line("Body", bd.summary))
+    out.extend(bd.detail)
+
+    different = status_diff or bool(hchanges) or bd.different
+    parts = []
+    if status_diff:
+        parts.append("status")
+    if hchanges:
+        parts.append("%d header(s)" % len(hchanges))
+    if bd.different:
+        parts.append("body")
+    if different:
+        out.append(_section_line("Result", red("DIFFERENT") + dim(" (" + ", ".join(parts) + ")")))
+    else:
+        out.append(_section_line("Result", green("IDENTICAL")))
+
+    data: Dict[str, Any] = {
+        "tool": "rp",
+        "version": VERSION,
+        "mode": "diff",
+        "different": different,
+        "a": _source_dict(la),
+        "b": _source_dict(lb),
+        "status": {
+            "different": status_diff,
+            "a": {"code": a.status, "reason": a.reason},
+            "b": {"code": b.status, "reason": b.reason},
+        },
+        "headers": {
+            "different": bool(hchanges),
+            "ignored": sorted(ignore),
+            "changes": [
+                {"op": op, "name": name, "a": old, "b": new}
+                for op, name, old, new in hchanges
+            ],
+        },
+        "body": _body_diff_dict(bd),
+        "exit_code": 1 if different else 0,
+    }
+    return DiffReport(different=different, human_lines=out, data=data)
+
+
+def render_diff(la: LoadedSource, lb: LoadedSource, args: Any) -> Tuple[List[str], bool]:
+    report = build_diff_report(la, lb, args)
+    return report.human_lines, report.different
+
+
+# --------------------------------------------------------------------------
+# Fuzz engine
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class FuzzResult:
+    index: int
+    payload: str
+    status: Optional[int] = None
+    length: Optional[int] = None
+    delta: Optional[int] = None
+    words: Optional[int] = None
+    sim: Optional[float] = None
+    elapsed_ms: float = 0.0
+    flags: List[str] = field(default_factory=list)
+    reflection: str = ""
+    location: str = ""
+    error: Optional[str] = None
+    saved: str = ""
+    saved_request: str = ""
+    skipped: bool = False
+
+
+@dataclass
+class FuzzContext:
+    template: HttpRequest
+    marker: str
+    net: NetOptions
+    baseline_body: str
+    baseline_headers: str
+    baseline_status: int
+    baseline_len: int
+    baseline_ms: float
+    len_tolerance: float
+    sim_threshold: float
+    slow_ms: float
+    delay: float
+    save_dir: Optional[str]
+    save_all: bool
+    total: int
+    retries: int
+    save_requests: bool = False
+    match_status: List[Tuple[int, int]] = field(default_factory=list)
+    filter_status: List[Tuple[int, int]] = field(default_factory=list)
+    match_regex: Optional[re.Pattern] = None
+    filter_regex: Optional[re.Pattern] = None
+    progress: bool = False
+    progress_lock: Optional[Any] = None
+    progress_count: int = 0
+    progress_step: int = 1
+    pre: Optional[Tuple[Dict[str, str], List[str]]] = None
+    import_pre_cookies: bool = False
+
+
+def parse_status_ranges(spec: str, flag_name: str) -> List[Tuple[int, int]]:
+    """Parse '200,301-302,403' into inclusive (low, high) ranges."""
+    ranges: List[Tuple[int, int]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d{3})(?:-(\d{3}))?", part)
+        if not m:
+            raise RpError(
+                "invalid %s value %r (expected e.g. 200,301-302,403)" % (flag_name, part)
+            )
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) else lo
+        if hi < lo:
+            raise RpError("invalid %s range %r (end < start)" % (flag_name, part))
+        ranges.append((lo, hi))
+    if not ranges:
+        raise RpError("%s must not be empty" % flag_name)
+    return ranges
+
+
+def status_in_ranges(status: int, ranges: Sequence[Tuple[int, int]]) -> bool:
+    return any(lo <= status <= hi for lo, hi in ranges)
+
+
+def serialize_request(req: HttpRequest) -> bytes:
+    """Serialize a request in origin-form, exactly as it is sent (minus proxy details)."""
+    headers = finalize_headers(req)
+    head = "%s %s HTTP/1.1\r\n" % (req.method, req.target or "/")
+    head += "".join("%s: %s\r\n" % (k, v) for k, v in headers) + "\r\n"
+    try:
+        head_bytes = head.encode("latin-1")
+    except UnicodeEncodeError:
+        head_bytes = head.encode("utf-8")
+    return head_bytes + req.body
+
+
+def substitute_marker(req: HttpRequest, marker: str, payload: str) -> HttpRequest:
+    r = req.copy()
+    r.target = r.target.replace(marker, payload)
+    r.headers = [
+        (k.replace(marker, payload), v.replace(marker, payload)) for k, v in r.headers
+    ]
+    mb = marker.encode("utf-8")
+    if mb and mb in r.body:
+        r.body = r.body.replace(mb, payload.encode("utf-8"))
+    return r
+
+
+def _template_contains(req: HttpRequest, marker: str) -> bool:
+    if marker in req.target:
+        return True
+    for k, v in req.headers:
+        if marker in k or marker in v:
+            return True
+    mb = marker.encode("utf-8")
+    return bool(mb) and mb in req.body
+
+
+def collect_payloads(args: Any) -> List[str]:
+    payloads: List[str] = []
+    wordlist = getattr(args, "wordlist", None)
+    if wordlist:
+        if wordlist == "-":
+            data = sys.stdin.buffer.read()
+        else:
+            try:
+                with open(wordlist, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                raise RpError("cannot read wordlist %r: %s" % (wordlist, e.strerror or e))
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if lines and lines[0].startswith("\ufeff"):
+            lines[0] = lines[0].lstrip("\ufeff")
+        payloads.extend(ln for ln in lines if ln != "")
+    payloads.extend(getattr(args, "payload", None) or [])
+    rng = getattr(args, "range", None)
+    if rng:
+        m = re.fullmatch(r"(-?\d+)-(-?\d+)", rng.strip())
+        if not m:
+            raise RpError("invalid --range %r (expected START-END, e.g. 1-1000 or 001-100)" % rng)
+        s_raw, e_raw = m.group(1), m.group(2)
+        start, end = int(s_raw), int(e_raw)
+        width = 0
+        digits = s_raw.lstrip("-")
+        if len(digits) > 1 and digits.startswith("0") and start >= 0:
+            width = len(digits)
+        count = abs(end - start) + 1
+        if count > 1000000:
+            raise RpError("--range is too large (%d values); split it into smaller ranges" % count)
+        step = 1 if end >= start else -1
+        for n in range(start, end + step, step):
+            if width:
+                payloads.append(("-" if n < 0 else "") + str(abs(n)).zfill(width))
+            else:
+                payloads.append(str(n))
+    return payloads
+
+
+def _reflection_variants(payload: str) -> List[str]:
+    variants = [payload]
+    try:
+        variants.append(html.escape(payload, quote=True))
+    except Exception:
+        pass
+    try:
+        variants.append(urllib.parse.quote(payload, safe=""))
+        variants.append(urllib.parse.quote_plus(payload))
+    except Exception:
+        pass
+    out: List[str] = []
+    for v in variants:
+        if v and v not in out:
+            out.append(v)
+    return out
+
+
+def check_reflection(
+    payload: str,
+    body_text: str,
+    headers_text: str,
+    baseline_body: str,
+    baseline_headers: str,
+) -> str:
+    """Return 'body', 'hdr', 'body+hdr' or ''.
+
+    Payload variants already present in the baseline response do not count.
+    """
+    variants = _reflection_variants(payload)
+    if not variants:
+        return ""
+    where: List[str] = []
+    if any((v in body_text) and (v not in baseline_body) for v in variants):
+        where.append("body")
+    if any((v in headers_text) and (v not in baseline_headers) for v in variants):
+        where.append("hdr")
+    return "+".join(where)
+
+
+def _sanitize_name(payload: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", payload).strip("._-")
+    return s[:40] or "empty"
+
+
+def _fuzz_file_base(ctx: FuzzContext, index: int, payload: str) -> str:
+    width = max(3, len(str(ctx.total)))
+    return "%0*d_%s" % (width, index, _sanitize_name(payload))
+
+
+def _save_fuzz_response(ctx: FuzzContext, index: int, payload: str, resp: Response) -> str:
+    assert ctx.save_dir is not None
+    path = os.path.join(ctx.save_dir, _fuzz_file_base(ctx, index, payload) + ".resp")
+    try:
+        with open(path, "wb") as f:
+            f.write(format_response_raw(resp))
+    except OSError as e:
+        raise RpError("cannot save response to %r: %s" % (path, e.strerror or e))
+    return path
+
+
+def _save_fuzz_request(ctx: FuzzContext, index: int, payload: str, req: HttpRequest) -> str:
+    assert ctx.save_dir is not None
+    path = os.path.join(ctx.save_dir, _fuzz_file_base(ctx, index, payload) + ".req")
+    try:
+        with open(path, "wb") as f:
+            f.write(serialize_request(req))
+    except OSError as e:
+        raise RpError("cannot save request to %r: %s" % (path, e.strerror or e))
+    return path
+
+
+def _progress_tick(ctx: FuzzContext) -> None:
+    if not ctx.progress or ctx.progress_lock is None:
+        return
+    with ctx.progress_lock:
+        ctx.progress_count += 1
+        n = ctx.progress_count
+        if n % ctx.progress_step == 0 or n == ctx.total:
+            pct = int(n * 100 / ctx.total) if ctx.total else 100
+            sys.stderr.write("\r[*] progress: %d/%d (%d%%)" % (n, ctx.total, pct))
+            if n == ctx.total:
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+
+
+def _fuzz_one(index: int, payload: str, ctx: FuzzContext) -> FuzzResult:
+    t0 = time.perf_counter()
+    try:
+        if ctx.delay > 0:
+            time.sleep(ctx.delay)
+        req = substitute_marker(ctx.template, ctx.marker, payload)
+        # variables/cookies are applied after marker substitution so that a token
+        # value which happens to contain the marker text is not rewritten per payload
+        if ctx.pre:
+            req = apply_template_vars(
+                req, ctx.pre[0], ctx.pre[1], import_cookies=ctx.import_pre_cookies
+            )
+        try:
+            resp = send_with_retries(req, ctx.net, ctx.retries)
+        except RequestError as e:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return FuzzResult(
+                index=index,
+                payload=payload,
+                elapsed_ms=elapsed_ms,
+                flags=["error"],
+                error=str(e),
+            )
+
+        elapsed_ms = resp.elapsed * 1000.0
+        body_text = resp.text
+        headers_text = _headers_text(resp, _REFLECTION_IGNORED_HEADERS)
+        length = len(resp.body)
+        delta = length - ctx.baseline_len
+        words = len(body_text.split())
+        sim = similarity_ratio(body_text, ctx.baseline_body)
+        reflection = check_reflection(
+            payload, body_text, headers_text, ctx.baseline_body, ctx.baseline_headers
+        )
+
+        flags: List[str] = []
+        if resp.status != ctx.baseline_status:
+            flags.append("status")
+        if abs(delta) > max(16.0, ctx.baseline_len * ctx.len_tolerance):
+            flags.append("len")
+        if sim < ctx.sim_threshold:
+            flags.append("sim")
+        if elapsed_ms > max(ctx.slow_ms, ctx.baseline_ms * 3.0 + 200.0):
+            flags.append("time")
+        if "body" in reflection:
+            flags.append("reflect:body")
+        if "hdr" in reflection:
+            flags.append("reflect:hdr")
+
+        skipped = False
+        if ctx.match_status and not status_in_ranges(resp.status, ctx.match_status):
+            skipped = True
+        elif ctx.filter_status and status_in_ranges(resp.status, ctx.filter_status):
+            skipped = True
+        if not skipped and ctx.match_regex is not None and not ctx.match_regex.search(body_text):
+            skipped = True
+        if not skipped and ctx.filter_regex is not None and ctx.filter_regex.search(body_text):
+            skipped = True
+
+        result = FuzzResult(
+            index=index,
+            payload=payload,
+            status=resp.status,
+            length=length,
+            delta=delta,
+            words=words,
+            sim=sim,
+            elapsed_ms=elapsed_ms,
+            flags=flags,
+            reflection=reflection,
+            location=resp.header("Location") or "",
+            skipped=skipped,
+        )
+        if ctx.save_dir and not skipped and (flags or ctx.save_all):
+            result.saved = _save_fuzz_response(ctx, index, payload, resp)
+            if ctx.save_requests:
+                result.saved_request = _save_fuzz_request(ctx, index, payload, req)
+        return result
+    except Exception as e:  # one bad payload must never abort the whole run
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return FuzzResult(
+            index=index,
+            payload=payload,
+            elapsed_ms=elapsed_ms,
+            flags=["error"],
+            error="%s: %s" % (type(e).__name__, e),
+        )
+    finally:
+        _progress_tick(ctx)
+
+
+def _display_payload(payload: str, width: int) -> str:
+    s = (
+        payload.replace("\\", "\\\\")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    if width > 0 and len(s) > width:
+        s = s[: max(0, width - 1)] + "…"
+    return s
+
+
+def _pad(s: str, width: int, align: str = "<") -> str:
+    return s.rjust(width) if align == ">" else s.ljust(width)
+
+
+def render_fuzz_table(results: Sequence[FuzzResult], args: Any) -> List[str]:
+    pw = max(8, int(getattr(args, "payload_width", 32)))
+    header = ["#", "PAYLOAD", "STATUS", "LEN", "DELTA", "WORDS", "SIM", "MS", "FLAGS"]
+    rows: List[List[str]] = []
+    for r in results:
+        if r.error is not None:
+            rows.append([
+                str(r.index), _display_payload(r.payload, pw), "ERR", "-", "-", "-", "-",
+                "%.1f" % r.elapsed_ms, ",".join(r.flags),
+            ])
+        else:
+            rows.append([
+                str(r.index),
+                _display_payload(r.payload, pw),
+                str(r.status if r.status is not None else "-"),
+                str(r.length if r.length is not None else "-"),
+                ("%+d" % r.delta) if r.delta is not None else "-",
+                str(r.words if r.words is not None else "-"),
+                ("%.1f%%" % (r.sim * 100.0)) if r.sim is not None else "-",
+                "%.1f" % r.elapsed_ms,
+                ",".join(r.flags),
+            ])
+    widths = [len(h) for h in header]
+    for row in rows:
+        for i in range(8):
+            widths[i] = max(widths[i], len(row[i]))
+    lines: List[str] = []
+    head_cells = []
+    for i, h in enumerate(header[:8]):
+        align = ">" if i not in (1,) else "<"
+        head_cells.append(bold(_pad(h, widths[i], align)))
+    head_cells.append(bold(header[8]))
+    lines.append("  " + "  ".join(head_cells))
+    for r, row in zip(results, rows):
+        flags = row[8]
+        cells: List[str] = []
+        for i in range(8):
+            cell = _pad(row[i], widths[i], ">" if i not in (1,) else "<")
+            if i == 1:
+                if flags:
+                    cell = bold(cell)
+            elif i == 2:
+                if r.status is not None:
+                    cell = paint(cell, _status_color(r.status), "1")
+                else:
+                    cell = red(cell)
+            elif i == 3:
+                if "len" in r.flags:
+                    cell = yellow(cell)
+            elif i == 6:
+                if "sim" in r.flags:
+                    cell = red(cell)
+            elif i == 7:
+                if "time" in r.flags:
+                    cell = yellow(cell)
+            cells.append(cell)
+        if flags:
+            flag_cell = red(flags) if r.error is not None else yellow(flags)
+        else:
+            flag_cell = dim("-")
+        cells.append(flag_cell)
+        lines.append(("  " + "  ".join(cells)).rstrip())
+    return lines
+
+
+def _fuzz_result_dict(r: FuzzResult) -> Dict[str, Any]:
+    return {
+        "index": r.index,
+        "payload": r.payload,
+        "status": r.status,
+        "length": r.length,
+        "delta": r.delta,
+        "words": r.words,
+        "similarity": round(r.sim, 4) if r.sim is not None else None,
+        "elapsed_ms": round(r.elapsed_ms, 1),
+        "flags": list(r.flags),
+        "reflection": r.reflection,
+        "location": r.location,
+        "error": r.error,
+        "saved": r.saved,
+        "saved_request": r.saved_request,
+    }
+
+
+def _write_text_file(path: str, content: str, what: str) -> None:
+    try:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+    except OSError as e:
+        raise RpError("cannot write %s %r: %s" % (what, path, e.strerror or e))
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def net_options(args: Any) -> NetOptions:
+    timeout = float(args.timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise RpError("--timeout must be a finite number > 0")
+    retries = int(args.retries)
+    if retries < 0:
+        raise RpError("--retries must be >= 0")
+    max_redirects = int(args.max_redirects)
+    if max_redirects < 0:
+        raise RpError("--max-redirects must be >= 0")
+    return NetOptions(
+        proxy=args.proxy,
+        verify=bool(args.verify),
+        timeout=timeout,
+        follow=bool(args.follow),
+        retries=retries,
+        max_redirects=max_redirects,
+        cafile=getattr(args, "cafile", None),
+    )
+
+
+def cmd_send(args: Any) -> int:
+    net = net_options(args)
+    if getattr(args, "pre", None) == "-" and args.request == "-":
+        raise RpError(_VAR_STDIN_ERROR)
+    req = load_request(args.request, args)
+    pre = prepare_pre_request(args, net)
+    req = apply_pre(req, args, pre)
+    resp = send_with_retries(req, net, net.retries)
+    if args.output:
+        try:
+            with open(args.output, "wb") as f:
+                f.write(format_response_raw(resp))
+        except OSError as e:
+            raise RpError("cannot write %r: %s" % (args.output, e.strerror or e))
+    if not args.quiet:
+        sys.stdout.write(render_response(resp, args))
+        sys.stdout.flush()
+    if args.meta:
+        sys.stderr.write(
+            "[rp] %d %s | %d B | %.1f ms | %s\n"
+            % (resp.status, resp.reason, len(resp.body), resp.elapsed * 1000.0, resp.url)
+        )
+    for note in resp.notes:
+        sys.stderr.write("[rp] note: %s\n" % note)
+    return 0
+
+
+def cmd_diff(args: Any) -> int:
+    net = net_options(args)
+    if args.a == "-" and args.b == "-":
+        raise RpError("only one of A/B can be read from stdin")
+    for p in getattr(args, "ignore_key", None) or []:
+        try:
+            re.compile(p, re.I)
+        except re.error as e:
+            raise RpError("invalid --ignore-key regex %r: %s" % (p, e))
+    if args.context < 0:
+        raise RpError("--context must be >= 0")
+    if args.max_lines < 0:
+        raise RpError("--max-lines must be >= 0")
+    if args.line_width < 0:
+        raise RpError("--line-width must be >= 0")
+    if getattr(args, "pre", None) == "-" and (args.a == "-" or args.b == "-"):
+        raise RpError(_VAR_STDIN_ERROR)
+    pre = prepare_pre_request(args, net)
+    la = load_diff_source(args.a, args, net, pre)
+    lb = load_diff_source(args.b, args, net, pre)
+    report = build_diff_report(la, lb, args)
+    if getattr(args, "json", None) == "-":
+        sys.stdout.write(json.dumps(report.data, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write("\n".join(report.human_lines) + "\n")
+        sys.stdout.flush()
+        if getattr(args, "json", None):
+            _write_text_file(
+                args.json,
+                json.dumps(report.data, ensure_ascii=False, indent=2) + "\n",
+                "JSON output",
+            )
+    return 1 if report.different else 0
+
+
+def cmd_fuzz(args: Any) -> int:
+    net = net_options(args)
+    if args.request == "-" and args.wordlist == "-":
+        raise RpError("request and wordlist cannot both be read from stdin")
+    if getattr(args, "pre", None) == "-" and (args.request == "-" or args.wordlist == "-"):
+        raise RpError(_VAR_STDIN_ERROR)
+    if args.workers < 1 or args.workers > 256:
+        raise RpError("--workers must be between 1 and 256")
+    if not math.isfinite(args.delay) or args.delay < 0:
+        raise RpError("--delay must be a finite number >= 0")
+    if not math.isfinite(args.len_tolerance) or args.len_tolerance < 0:
+        raise RpError("--len-tolerance must be a finite number >= 0")
+    if not math.isfinite(args.sim_threshold) or not (0.0 <= args.sim_threshold <= 1.0):
+        raise RpError("--sim-threshold must be between 0 and 1")
+    if not math.isfinite(args.slow_ms) or args.slow_ms < 0:
+        raise RpError("--slow-ms must be a finite number >= 0")
+    if args.save_all and not args.save_dir:
+        raise RpError("--save-all requires --save-dir")
+    if args.save_requests and not args.save_dir:
+        raise RpError("--save-requests requires --save-dir")
+    if args.json == "-" and args.csv == "-":
+        raise RpError("only one of --json / --csv can write to stdout")
+    marker = args.marker
+    if marker == "":
+        raise RpError("--marker must not be empty")
+
+    match_status = parse_status_ranges(args.match_status, "--match-status") if args.match_status else []
+    filter_status = parse_status_ranges(args.filter_status, "--filter-status") if args.filter_status else []
+    try:
+        match_regex = re.compile(args.match_regex, re.S) if args.match_regex else None
+    except re.error as e:
+        raise RpError("invalid --match-regex: %s" % e)
+    try:
+        filter_regex = re.compile(args.filter_regex, re.S) if args.filter_regex else None
+    except re.error as e:
+        raise RpError("invalid --filter-regex: %s" % e)
+
+    req = load_request(args.request, args)
+    if not _template_contains(req, marker):
+        raise RpError(
+            "marker %r not found in the request (path, headers or body); "
+            "place it where the payload should be inserted" % marker
+        )
+    payloads = collect_payloads(args)
+    if not payloads:
+        raise RpError("no payloads: wordlist/range/payload list is empty")
+
+    if getattr(args, "dry_run", False):
+        parse_var_specs(args)  # validate --pre/--var syntax without sending anything
+        preview_n = min(3, len(payloads))
+        previews = []
+        for idx, payload in enumerate(payloads[:preview_n], 1):
+            previews.append({
+                "index": idx,
+                "payload": payload,
+                "request": serialize_request(
+                    substitute_marker(req, marker, payload)
+                ).decode("latin-1", "replace"),
+            })
+        plan = {
+            "tool": "rp",
+            "version": VERSION,
+            "mode": "fuzz",
+            "dry_run": True,
+            "request": {"method": req.method, "url": display_url(req)},
+            "count": len(payloads),
+            "previews": previews,
+        }
+
+        def plan_csv() -> str:
+            buf = io.StringIO(newline="")
+            writer = csv.writer(buf)
+            writer.writerow(["index", "payload", "request"])
+            for p in previews:
+                writer.writerow([p["index"], p["payload"], p["request"]])
+            return buf.getvalue()
+
+        if args.json == "-":
+            sys.stdout.write(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+            sys.stdout.flush()
+            return 0
+        if args.csv == "-":
+            sys.stdout.write(plan_csv())
+            sys.stdout.flush()
+            return 0
+        out = [
+            "%s dry-run: %d request(s) would be sent to %s"
+            % (cyan("[*]"), len(payloads), display_url(req))
+        ]
+        for p in previews:
+            out.append("")
+            out.append(dim("--- request #%d (payload=%r) ---" % (p["index"], p["payload"])))
+            out.append(p["request"].rstrip("\r\n"))
+        if len(payloads) > preview_n:
+            out.append(dim("... (%d more request(s))" % (len(payloads) - preview_n)))
+        if getattr(args, "pre", None):
+            out.append(dim("note: --pre is not sent in dry-run; {{...}} placeholders are left as-is"))
+        sys.stdout.write("\n".join(out) + "\n")
+        sys.stdout.flush()
+        if args.json:
+            _write_text_file(
+                args.json, json.dumps(plan, ensure_ascii=False, indent=2) + "\n", "JSON output"
+            )
+        if args.csv:
+            _write_text_file(args.csv, plan_csv(), "CSV output")
+        return 0
+
+    pre = prepare_pre_request(args, net)
+
+    baseline_req = apply_pre(substitute_marker(req, marker, args.baseline), args, pre)
+    try:
+        base_resp = send_with_retries(baseline_req, net, net.retries)
+    except RequestError as e:
+        raise RequestError("baseline request failed: %s" % e)
+    base_ms = base_resp.elapsed * 1000.0
+
+    if args.save_dir:
+        try:
+            os.makedirs(args.save_dir, exist_ok=True)
+        except OSError as e:
+            raise RpError("cannot create --save-dir %r: %s" % (args.save_dir, e.strerror or e))
+
+    ctx = FuzzContext(
+        template=req,
+        marker=marker,
+        net=net,
+        baseline_body=base_resp.text,
+        baseline_headers=_headers_text(base_resp, _REFLECTION_IGNORED_HEADERS),
+        baseline_status=base_resp.status,
+        baseline_len=len(base_resp.body),
+        baseline_ms=base_ms,
+        len_tolerance=float(args.len_tolerance),
+        sim_threshold=float(args.sim_threshold),
+        slow_ms=float(args.slow_ms),
+        delay=float(args.delay),
+        save_dir=args.save_dir,
+        save_all=bool(args.save_all),
+        total=len(payloads),
+        retries=net.retries,
+        save_requests=bool(args.save_requests),
+        match_status=match_status,
+        filter_status=filter_status,
+        match_regex=match_regex,
+        filter_regex=filter_regex,
+        progress=bool(args.progress),
+        progress_lock=threading.Lock(),
+        progress_count=0,
+        progress_step=max(1, len(payloads) // 10),
+        pre=pre,
+        import_pre_cookies=bool(args.pre_cookies),
+    )
+
+    started = time.perf_counter()
+    pool = ThreadPoolExecutor(max_workers=int(args.workers))
+    futures = []
+    try:
+        futures = [
+            pool.submit(_fuzz_one, idx, payload, ctx)
+            for idx, payload in enumerate(payloads, 1)
+        ]
+        all_results = [f.result() for f in futures]
+    except KeyboardInterrupt:
+        for f in futures:
+            f.cancel()
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # Python 3.8
+            pool.shutdown(wait=False)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    wall = time.perf_counter() - started
+
+    visible = [r for r in all_results if not r.skipped]
+    filtered_out = len(all_results) - len(visible)
+    interesting = [r for r in visible if r.flags]
+    errors = [r for r in visible if r.error is not None]
+    flag_counts: Dict[str, int] = {}
+    for r in visible:
+        for fl in r.flags:
+            flag_counts[fl] = flag_counts.get(fl, 0) + 1
+    saved_count = sum(1 for r in visible if r.saved)
+
+    doc = {
+        "tool": "rp",
+        "version": VERSION,
+        "mode": "fuzz",
+        "request": {"method": req.method, "url": display_url(req)},
+        "baseline": {
+            "value": args.baseline,
+            "status": base_resp.status,
+            "reason": base_resp.reason,
+            "length": len(base_resp.body),
+            "words": len(base_resp.text.split()),
+            "elapsed_ms": round(base_ms, 1),
+        },
+        "thresholds": {
+            "len_tolerance": args.len_tolerance,
+            "sim_threshold": args.sim_threshold,
+            "slow_ms": args.slow_ms,
+        },
+        "filters": {
+            "match_status": args.match_status,
+            "filter_status": args.filter_status,
+            "match_regex": args.match_regex,
+            "filter_regex": args.filter_regex,
+        },
+        "results": [_fuzz_result_dict(r) for r in visible],
+        "summary": {
+            "sent": len(all_results),
+            "total": len(visible),
+            "filtered": filtered_out,
+            "interesting": len(interesting),
+            "errors": len(errors),
+            "saved": saved_count,
+            "flags": flag_counts,
+        },
+    }
+
+    def csv_text() -> str:
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf)
+        writer.writerow([
+            "index", "payload", "status", "length", "delta", "words", "similarity",
+            "elapsed_ms", "flags", "reflection", "location", "error", "saved", "saved_request",
+        ])
+        for r in visible:
+            d = _fuzz_result_dict(r)
+            writer.writerow([
+                d["index"], d["payload"], "" if d["status"] is None else d["status"],
+                "" if d["length"] is None else d["length"],
+                "" if d["delta"] is None else d["delta"],
+                "" if d["words"] is None else d["words"],
+                "" if d["similarity"] is None else d["similarity"],
+                d["elapsed_ms"], ";".join(d["flags"]), d["reflection"], d["location"],
+                d["error"] or "", d["saved"], d["saved_request"],
+            ])
+        return buf.getvalue()
+
+    if args.json == "-":
+        sys.stdout.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+    elif args.csv == "-":
+        sys.stdout.write(csv_text())
+        sys.stdout.flush()
+    else:
+        out: List[str] = []
+        out.append(
+            "%s baseline: %d %s · %d B · %.1f ms  (value=%r)"
+            % (
+                cyan("[*]"), base_resp.status, base_resp.reason, len(base_resp.body),
+                base_ms, args.baseline,
+            )
+        )
+        shown = interesting if args.only_interesting else visible
+        if shown:
+            out.extend(render_fuzz_table(shown, args))
+        elif args.only_interesting and visible:
+            out.append(dim("  (no payloads flagged as interesting)"))
+        elif filtered_out:
+            out.append(dim("  (no payloads passed the filters)"))
+        else:
+            out.append(dim("  (no payloads flagged as interesting)"))
+        out.append(
+            "%s %d payload(s) · %d interesting · %d error(s) · %.1fs"
+            % (cyan("[*]"), len(visible), len(interesting), len(errors), wall)
+        )
+        if filtered_out:
+            out.append("    filtered out: %d payload(s) (sent %d)" % (filtered_out, len(all_results)))
+        if flag_counts:
+            out.append(
+                "    flags: "
+                + ", ".join("%s=%d" % (k, flag_counts[k]) for k in sorted(flag_counts))
+            )
+        if saved_count:
+            out.append("    saved %d result(s) to %s" % (saved_count, args.save_dir))
+        for e in errors[:10]:
+            out.append(
+                red("  ! #%d %s: %s" % (e.index, _display_payload(e.payload, 24), e.error))
+            )
+        if len(errors) > 10:
+            out.append(red("  ! ... and %d more error(s)" % (len(errors) - 10)))
+        sys.stdout.write("\n".join(out) + "\n")
+        sys.stdout.flush()
+
+    if args.json and args.json != "-":
+        _write_text_file(args.json, json.dumps(doc, ensure_ascii=False, indent=2) + "\n", "JSON output")
+    if args.csv and args.csv != "-":
+        _write_text_file(args.csv, csv_text(), "CSV output")
+    if getattr(args, "fail_on_interesting", False) and interesting:
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+EPILOG = """\
+examples:
+  # replay a raw request copied from Burp, overriding a header and the body
+  rp send req.txt -H 'X-Forwarded-For: 127.0.0.1' -d 'user=admin'
+
+  # send a request straight from stdin, pretty-print JSON, save the response
+  cat req.txt | rp send - --pretty -o resp.txt
+
+  # CSRF / session flow: fetch a token first and inject it as {{csrf}}
+  rp send req.txt --pre login.req --var 'csrf=name="csrf" value="([^"]+)"' --pre-cookies
+
+  # IDOR check: user A's session vs user B's session, JSON-aware diff
+  rp diff req_userA.txt req_userB.txt
+
+  # compare offline responses, ignoring volatile values, JSON-only exit code
+  rp diff resp1.txt resp2.txt --ignore-dynamic --ignore-key 'timestamp|nonce'
+
+  # enumerate numeric IDs, flag anomalies, save requests + responses
+  rp fuzz req.txt --range 1-5000 --workers 16 --save-dir out/ --save-requests
+
+  # machine-readable diff for CI / scripts (exit 1 when different)
+  rp diff resp_a.txt resp_b.txt --json diff.json
+
+  # preview requests without sending anything
+  rp fuzz req.txt --range 1-5 --dry-run
+
+  # fuzz a parameter with a wordlist through Burp, flag reflections and timing
+  rp fuzz req.txt -w payloads.txt --proxy http://127.0.0.1:8080
+
+  # only show non-404 responses, fail (exit 1) if anything is flagged
+  rp fuzz req.txt --range 1-1000 --filter-status 404 --fail-on-interesting
+
+  # vhost fuzzing: keep connecting to the same IP, vary the Host header
+  rp fuzz vhost_req.txt -w vhosts.txt --connect-to 10.10.10.5
+
+pre-request variables:
+  --pre SOURCE sends a request first (login, CSRF page, ...). --var NAME=REGEX
+  extracts a value from its response (capture group 1 if present, else the whole
+  match) and substitutes {{NAME}} in the path, headers and body. --pre-cookies
+  merges Set-Cookie from the --pre response (including redirects) into Cookie.
+
+markers:
+  The raw request (or URL) must contain FUZZ (change with --marker). It can be
+  in the path, any header (including Host), or the body. The network destination
+  is taken from the original Host header / --host / --connect-to.
+
+exit codes:
+  0  success / responses identical / no interesting fuzz results
+  1  diff found differences, --fail-on-interesting fired, or a network failure
+  2  usage, configuration or input error
+
+Use rp only against systems you are authorized to test.
+"""
+
+
+SEND_EPILOG = """\
+examples:
+  rp send req.txt -H 'X-Forwarded-For: 127.0.0.1' -d 'user=admin'
+  rp send req.txt --path /api/v2/users/1 -X DELETE --rm-header 'If-None-Match'
+  rp send https://target/api/me --pretty
+  cat req.txt | rp send - --proxy http://127.0.0.1:8080
+  rp send req.txt --pre login.req --var 'csrf=name="csrf" value="([^"]+)"' --pre-cookies
+
+input:
+  req.txt is a raw HTTP request as copied by Burp ("Copy request"), or a URL,
+  or "-" for stdin. CLI overrides are applied on top of the file and
+  Content-Length is recalculated. Raw requests without an absolute URL default
+  to https unless the Host header uses :80 (http) or :443; use --scheme to force.
+"""
+
+DIFF_EPILOG = """\
+examples:
+  rp diff req_userA.txt req_userB.txt
+  rp diff https://target/api/user/1 https://target/api/user/2 --ignore-dynamic
+  rp diff resp_before.txt resp_after.txt --ignore-key 'timestamp|request_id'
+  rp diff a.txt b.txt --json -            # JSON to stdout, exit 1 if different
+
+inputs:
+  Each side can be a saved raw response, a raw request file (sent first), a URL,
+  or "-" for stdin; sides can be mixed. Request overrides (-H, -d, --pre, ...)
+  apply to both sides. Exit codes: 0 identical, 1 different (or network error),
+  2 usage/input error.
+"""
+
+FUZZ_EPILOG = """\
+examples:
+  rp fuzz req.txt --range 1-1000 --workers 16 --only-interesting
+  rp fuzz req.txt -w payloads.txt --baseline 1 --filter-status 404
+  rp fuzz 'https://target/search?q=FUZZ' -p '<script>alert(1)</script>'
+  rp fuzz req.txt --range 1-100 --save-dir out --save-requests --fail-on-interesting
+  rp fuzz req.txt --range 1-5 --dry-run --json -
+
+marker:
+  The request file or URL must contain FUZZ (change with --marker). It can be in
+  the path, any header (including Host), or the body. The baseline request is
+  the same template with the marker replaced by --baseline VALUE (default: "").
+
+exit codes:
+  0  finished, nothing flagged (or --fail-on-interesting not set)
+  1  --fail-on-interesting is set and at least one visible result is flagged,
+     or the baseline request failed at the network level
+  2  usage, configuration or input error
+"""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="rp",
+        description="Raw HTTP repeater, semantic response differ and anomaly-aware fuzzer.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=EPILOG,
+    )
+    parser.add_argument("--version", action="version", version="rp " + VERSION)
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    net = argparse.ArgumentParser(add_help=False)
+    net.add_argument(
+        "--proxy", metavar="URL",
+        help="HTTP proxy for all requests (e.g. http://127.0.0.1:8080 for Burp)",
+    )
+    net.add_argument(
+        "--verify", action="store_true",
+        help="verify TLS certificates (default: off — pentest targets often use self-signed certs)",
+    )
+    net.add_argument(
+        "--cafile", metavar="FILE",
+        help="verify TLS using this CA bundle (e.g. a Burp/corporate CA); implies --verify",
+    )
+    net.add_argument(
+        "--timeout", type=float, default=15.0, metavar="SEC",
+        help="per-request timeout in seconds (default: 15)",
+    )
+    net.add_argument("--follow", action="store_true", help="follow HTTP redirects")
+    net.add_argument(
+        "--max-redirects", type=int, default=5, metavar="N",
+        help="redirect limit with --follow (default: 5)",
+    )
+    net.add_argument(
+        "--retries", type=int, default=0, metavar="N",
+        help="retry failed requests N times (default: 0)",
+    )
+    net.add_argument(
+        "--color", choices=["auto", "always", "never"], default="auto",
+        help="colorize output (default: auto)",
+    )
+
+    ov = argparse.ArgumentParser(add_help=False)
+    ov.add_argument("-X", "--method", metavar="METHOD", help="override the HTTP method")
+    ov.add_argument("--path", metavar="TARGET", help="override the request target (path?query)")
+    ov.add_argument(
+        "--host", metavar="HOST[:PORT]",
+        help="override destination host and Host header",
+    )
+    ov.add_argument(
+        "--connect-to", metavar="HOST[:PORT]",
+        help="connect to this host/port while keeping the Host header as-is",
+    )
+    ov.add_argument("--scheme", choices=["http", "https"], help="override URL scheme")
+    ov.add_argument(
+        "-H", "--header", action="append", default=[], metavar="'NAME: VALUE'",
+        help="set/replace a request header (repeatable)",
+    )
+    ov.add_argument(
+        "--rm-header", action="append", default=[], metavar="NAME",
+        help="remove a request header (repeatable)",
+    )
+    ov.add_argument(
+        "-d", "--data", metavar="BODY",
+        help="override request body (switches GET to POST unless -X is given)",
+    )
+    ov.add_argument("--cookie", metavar="STRING", help="set the Cookie header")
+    ov.add_argument(
+        "--pre", metavar="SOURCE",
+        help="send this raw request file or URL first (login, CSRF token page, ...)",
+    )
+    ov.add_argument(
+        "--var", action="append", default=[], metavar="NAME=REGEX",
+        help="extract NAME from the --pre response (group 1 if present) and "
+             "substitute {{NAME}} in the request (repeatable)",
+    )
+    ov.add_argument(
+        "--pre-cookies", action="store_true",
+        help="merge Set-Cookie from the --pre response into the request Cookie header",
+    )
+
+    ps = sub.add_parser(
+        "send", parents=[ov, net],
+        help="replay a raw request with overrides (Burp / URL / stdin)",
+        description=(
+            "Send a raw HTTP request (Burp copy, URL, or stdin) and print the response.\n"
+            "Overrides (-H, -d, -X, --path, --host, --connect-to, ...) are applied on top\n"
+            "of the request; --pre/--var can fetch a token or session cookie first."
+        ),
+        epilog=SEND_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ps.add_argument("request", help="raw request file, URL, or - for stdin")
+    ps.add_argument("--pretty", action="store_true", help="pretty-print a JSON response body")
+    grp = ps.add_mutually_exclusive_group()
+    grp.add_argument("--headers-only", action="store_true", help="print only status line and headers")
+    grp.add_argument("--body-only", action="store_true", help="print only the response body")
+    ps.add_argument("-o", "--output", metavar="FILE", help="save the response (decoded) to FILE")
+    ps.add_argument("-q", "--quiet", action="store_true", help="do not print the response to stdout")
+    ps.add_argument("--meta", action="store_true", help="print status/size/time summary to stderr")
+
+    pd = sub.add_parser(
+        "diff", parents=[ov, net],
+        help="compare two responses semantically (JSON / HTML / text)",
+        description=(
+            "Compare two HTTP responses. Each side can be a saved response file, a raw\n"
+            "request file (it will be sent), a URL, or - for stdin. JSON bodies are\n"
+            "diffed structurally, HTML is compared by visible text, everything else\n"
+            "line by line. Response overrides (-H, -X, -d, --pre, ...) apply to both\n"
+            "sides. --json produces a machine-readable report."
+        ),
+        epilog=DIFF_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pd.add_argument("a", help="response file, raw request file, URL, or - for stdin")
+    pd.add_argument("b", help="response file, raw request file, URL, or - for stdin")
+    pd.add_argument(
+        "--mode", choices=["auto", "json", "html", "text"], default="auto",
+        help="body diff mode (default: auto)",
+    )
+    pd.add_argument(
+        "--ignore-dynamic", action="store_true",
+        help="normalize UUIDs, timestamps, long hex/base64 values before comparing",
+    )
+    pd.add_argument(
+        "--ignore-key", action="append", default=[], metavar="REGEX",
+        help="ignore JSON keys matching REGEX (repeatable)",
+    )
+    pd.add_argument(
+        "--context", type=int, default=3, metavar="N",
+        help="context lines in text diffs (default: 3)",
+    )
+    pd.add_argument(
+        "--max-lines", type=int, default=400, metavar="N",
+        help="maximum diff lines to print, 0 = unlimited (default: 400)",
+    )
+    pd.add_argument(
+        "--line-width", type=int, default=400, metavar="N",
+        help="truncate printed diff lines to N chars, 0 = no limit (default: 400)",
+    )
+    pd.add_argument(
+        "--all-headers", action="store_true",
+        help="also compare Date and Content-Length headers",
+    )
+    pd.add_argument(
+        "--ignore-header", action="append", default=[], metavar="NAME",
+        help="ignore this response header (repeatable)",
+    )
+    pd.add_argument(
+        "--json", metavar="FILE",
+        help="write a machine-readable diff to FILE (- for stdout)",
+    )
+
+    pf = sub.add_parser(
+        "fuzz", parents=[ov, net],
+        help="fuzz a request with payloads and flag anomalous responses",
+        description=(
+            "Replace the marker (FUZZ by default) in a raw request or URL with every\n"
+            "payload, compare each response to a baseline and flag anomalies:\n"
+            "  status  - HTTP status differs from baseline\n"
+            "  len     - body length changed beyond tolerance\n"
+            "  sim     - body similarity to baseline dropped below threshold\n"
+            "  time    - response is slow (possible blind injection / rate limit)\n"
+            "  reflect - payload (raw/HTML/URL-encoded) appears in body or headers\n"
+            "  error   - request failed (timeout, connection reset, ...)\n\n"
+            "Filters (--match-status/--filter-status/--match-regex/--filter-regex) are\n"
+            "applied after sending; only results that pass them appear in the table,\n"
+            "--json/--csv and --save-dir."
+        ),
+        epilog=FUZZ_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pf.add_argument("request", help="raw request file, URL, or - for stdin (must contain the marker)")
+    pf.add_argument("-w", "--wordlist", metavar="FILE", help="payload list, one per line (- for stdin)")
+    pf.add_argument(
+        "-p", "--payload", action="append", default=[], metavar="VALUE",
+        help="inline payload (repeatable)",
+    )
+    pf.add_argument(
+        "--range", metavar="A-B",
+        help="numeric payload range, e.g. 1-1000 or 001-100 (zero padding preserved)",
+    )
+    pf.add_argument("--marker", default="FUZZ", metavar="STR", help="placeholder in the request (default: FUZZ)")
+    pf.add_argument(
+        "--baseline", default="", metavar="VALUE",
+        help="replacement for the marker in the baseline request (default: empty)",
+    )
+    pf.add_argument("--workers", type=int, default=8, metavar="N", help="parallel requests (default: 8)")
+    pf.add_argument("--delay", type=float, default=0.0, metavar="SEC", help="delay before each request")
+    pf.add_argument(
+        "--len-tolerance", type=float, default=0.05, metavar="FRAC",
+        help="relative body-length delta considered normal (default: 0.05)",
+    )
+    pf.add_argument(
+        "--sim-threshold", type=float, default=0.85, metavar="FRAC",
+        help="similarity below this flags a response (default: 0.85)",
+    )
+    pf.add_argument(
+        "--slow-ms", type=float, default=1000.0, metavar="MS",
+        help="slow floor: flag when elapsed > max(MS, 3x baseline + 200 ms) (default: 1000)",
+    )
+    pf.add_argument("--only-interesting", action="store_true", help="show only flagged payloads in the table")
+    pf.add_argument("--payload-width", type=int, default=32, metavar="N", help="payload column width (default: 32)")
+    pf.add_argument("--save-dir", metavar="DIR", help="save raw responses for flagged payloads")
+    pf.add_argument("--save-all", action="store_true", help="with --save-dir, save every response")
+    pf.add_argument(
+        "--save-requests", action="store_true",
+        help="with --save-dir, also save the exact .req that produced each saved response",
+    )
+    pf.add_argument(
+        "--match-status", metavar="LIST",
+        help="only show responses with these status codes/ranges (e.g. 200,301-302,403)",
+    )
+    pf.add_argument(
+        "--filter-status", metavar="LIST",
+        help="hide responses with these status codes/ranges (e.g. 404,500-599)",
+    )
+    pf.add_argument("--match-regex", metavar="REGEX", help="only show responses whose body matches REGEX")
+    pf.add_argument("--filter-regex", metavar="REGEX", help="hide responses whose body matches REGEX")
+    pf.add_argument(
+        "--fail-on-interesting", action="store_true",
+        help="exit with code 1 if at least one payload is flagged (for CI / scripts)",
+    )
+    pf.add_argument("--dry-run", action="store_true", help="print planned requests and exit without sending anything")
+    pf.add_argument("--progress", action="store_true", help="print progress to stderr")
+    pf.add_argument("--json", metavar="FILE", help="write structured results to FILE (- for stdout)")
+    pf.add_argument("--csv", metavar="FILE", help="write results as CSV to FILE (- for stdout)")
+
+    return parser
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 2
+    set_color(getattr(args, "color", "auto"))
+    try:
+        if args.command == "send":
+            return cmd_send(args)
+        if args.command == "diff":
+            return cmd_diff(args)
+        if args.command == "fuzz":
+            return cmd_fuzz(args)
+        raise RpError("unknown command: %s" % args.command)
+    except RequestError as e:
+        sys.stderr.write("rp: error: %s\n" % e)
+        return 1
+    except RpError as e:
+        sys.stderr.write("rp: error: %s\n" % e)
+        return 2
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except Exception:
+            pass
+        return 0
+    except KeyboardInterrupt:
+        sys.stderr.write("\nrp: interrupted\n")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

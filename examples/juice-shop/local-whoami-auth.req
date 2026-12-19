@@ -1,0 +1,4 @@
+GET /rest/user/whoami HTTP/1.1
+Host: localhost:3000
+Accept: application/json
+Authorization: Bearer {{token}}

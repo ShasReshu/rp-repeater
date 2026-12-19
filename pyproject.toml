@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rp-repeater"
+version = "1.2.0"
+description = "Raw HTTP repeater, semantic response differ and anomaly-aware fuzzer for web pentesting and bug bounty"
+readme = "README.md"
+requires-python = ">=3.8"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "ShasReshu" }]
+keywords = ["security", "pentest", "bug-bounty", "http", "burp", "fuzzer", "diff"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Security",
+    "Topic :: Internet :: WWW/HTTP",
+]
+dependencies = []
+
+[project.optional-dependencies]
+brotli = ["brotli"]
+
+[project.urls]
+Homepage = "https://github.com/ShasReshu/rp-repeater"
+Source = "https://github.com/ShasReshu/rp-repeater"
+Changelog = "https://github.com/ShasReshu/rp-repeater/blob/main/CHANGELOG.md"
+Issues = "https://github.com/ShasReshu/rp-repeater/issues"
+
+[tool.setuptools]
+# The tool is a single self-contained executable Python script.
+script-files = ["rp"]

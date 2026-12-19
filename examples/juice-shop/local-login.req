@@ -1,0 +1,6 @@
+POST /rest/user/login HTTP/1.1
+Host: localhost:3000
+Content-Type: application/json
+Accept: application/json
+
+{"email":"admin@juice-sh.op","password":"admin123"}
